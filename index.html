@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>STARFALL — Starfighter Combat</title>
+<style>
+  :root { --amber: #ffb347; --cyan: #5fe8ff; --red: #ff4a3d; --ink: #e9e2d4; --dim: #8a8478; --panel: rgba(10,12,18,.82); --line: #3a3426; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: ui-monospace, Menlo, Consolas, monospace; color: var(--ink); }
+  #game { position: fixed; inset: 0; }
+  .overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; z-index: 10;
+    background: radial-gradient(ellipse at 70% 20%, rgba(90,40,120,.35), transparent 55%),
+                radial-gradient(ellipse at 15% 85%, rgba(20,90,130,.3), transparent 50%),
+                radial-gradient(ellipse at center, rgba(8,8,16,.9), rgba(0,0,0,.97)); }
+  #menu::before { content: ''; position: absolute; inset: 0; pointer-events: none; opacity: .55;
+    background-image: radial-gradient(1px 1px at 12% 22%, #fff, transparent), radial-gradient(1px 1px at 78% 12%, #fff, transparent),
+      radial-gradient(1.5px 1.5px at 42% 68%, #cde, transparent), radial-gradient(1px 1px at 88% 74%, #fff, transparent),
+      radial-gradient(1px 1px at 25% 90%, #fdd, transparent), radial-gradient(1px 1px at 60% 35%, #fff, transparent),
+      radial-gradient(1px 1px at 5% 55%, #fff, transparent), radial-gradient(1.5px 1.5px at 95% 40%, #ffe, transparent); }
+  .hidden { display: none !important; }
+  .panel { position: relative; width: min(1120px, 94vw); max-height: 94vh; overflow: auto; padding: 26px 32px; border: 1px solid var(--line);
+    background: var(--panel); box-shadow: 0 0 60px rgba(255,160,60,.08), inset 0 0 0 1px rgba(255,179,71,.06); }
+  .panel::-webkit-scrollbar { width: 8px; } .panel::-webkit-scrollbar-thumb { background: #3a3426; }
+  h1 { margin: 0; letter-spacing: .55em; color: var(--amber); font-size: 40px; font-weight: 800; text-shadow: 0 0 18px rgba(255,160,60,.45); }
+  .sub { color: var(--dim); margin: 4px 0 16px; font-size: 12px; letter-spacing: .12em; }
+  h2 { font-size: 12px; letter-spacing: .28em; color: var(--amber); margin: 18px 0 8px; font-weight: 700; opacity: .9; }
+  h2 small { color: var(--dim); letter-spacing: .1em; font-weight: 400; margin-left: 8px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .opt { border: 1px solid var(--line); padding: 8px 14px; cursor: pointer; font-size: 13px; background: rgba(30,26,20,.45); letter-spacing: .08em; user-select: none; }
+  .opt:hover { border-color: #7a6440; }
+  .opt.sel { border-color: var(--amber); color: var(--amber); background: rgba(255,179,71,.08); }
+  .opt.big { padding: 12px 22px; font-size: 15px; letter-spacing: .2em; }
+  .ships { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+  .ship { border: 1px solid var(--line); padding: 11px 12px; cursor: pointer; background: rgba(30,26,20,.4); transition: .12s; position: relative; }
+  .ship:hover { border-color: #7a6440; }
+  .ship.sel { border-color: var(--amber); background: rgba(255,179,71,.08); box-shadow: inset 0 0 0 1px var(--amber); }
+  .ship .fac { display: inline-block; font-size: 9px; letter-spacing: .15em; padding: 1px 5px; border: 1px solid; margin-bottom: 6px; }
+  .ship .fac.accord { color: var(--cyan); border-color: rgba(95,232,255,.5); }
+  .ship .fac.throne { color: #ff7a52; border-color: rgba(255,90,60,.5); }
+  .ship .n { font-size: 17px; color: #fff3dc; font-weight: bold; letter-spacing: .12em; }
+  .ship .m { font-size: 11px; color: var(--dim); margin: 2px 0 8px; }
+  .ship .d { font-size: 11px; color: #b5ad9e; line-height: 1.45; margin-top: 8px; min-height: 30px; }
+  .stat { display: grid; grid-template-columns: 62px 1fr; align-items: center; gap: 6px; font-size: 10px; color: var(--dim); letter-spacing: .1em; margin: 3px 0; }
+  .stat .b { height: 5px; background: rgba(255,255,255,.07); position: relative; }
+  .stat .b i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--amber); box-shadow: 0 0 6px rgba(255,179,71,.6); }
+  .stat .b i.c { background: var(--cyan); box-shadow: 0 0 6px rgba(95,232,255,.6); }
+  .maps { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+  .map { border: 1px solid var(--line); padding: 14px; cursor: pointer; min-height: 70px; position: relative; overflow: hidden; }
+  .map .n { font-size: 15px; font-weight: bold; letter-spacing: .2em; color: #fff3dc; position: relative; }
+  .map .d { font-size: 11px; color: #c8bfae; margin-top: 6px; line-height: 1.4; position: relative; }
+  .map.space { background: radial-gradient(circle at 80% 30%, rgba(160,80,200,.45), transparent 50%), radial-gradient(circle at 20% 80%, rgba(40,120,180,.4), transparent 55%), #07070f; }
+  .map.planet { background: radial-gradient(circle at 85% 20%, rgba(255,230,200,.5) 0 6%, transparent 7%), radial-gradient(circle at 70% 30%, rgba(220,200,255,.4) 0 3%, transparent 4%), linear-gradient(#5a2d6e, #c26b3a 70%, #6b3a1f); }
+  .map:hover { border-color: #7a6440; }
+  .map.sel { border-color: var(--amber); box-shadow: inset 0 0 0 1px var(--amber); }
+  button.go { margin-top: 20px; padding: 14px 42px; font: inherit; font-size: 16px; font-weight: 700; letter-spacing: .35em; background: var(--amber); color: #1a1208; border: 0; cursor: pointer; }
+  button.go:hover { background: #ffc978; }
+  button.go.alt { background: #2a241a; color: var(--ink); border: 1px solid var(--line); }
+  button.go.alt:hover { background: #3a3224; }
+  button.sm { font: inherit; font-size: 12px; letter-spacing: .15em; padding: 8px 14px; background: #2a241a; color: var(--ink); border: 1px solid var(--line); cursor: pointer; }
+  button.sm:hover { border-color: var(--amber); }
+  input.txt { font: inherit; font-size: 14px; padding: 8px 10px; background: #0b0a08; color: #fff3dc; border: 1px solid var(--line); letter-spacing: .15em; width: 160px; }
+  input.txt:focus { outline: none; border-color: var(--amber); }
+  #codeIn { text-transform: uppercase; width: 120px; }
+  .keys { margin-top: 18px; font-size: 12px; color: #9a9384; line-height: 1.75; columns: 2; }
+  kbd { border: 1px solid #5a4c34; padding: 0 5px; border-radius: 3px; color: #fff3dc; background: #15120d; }
+  .err { color: var(--red); font-size: 12px; margin-top: 8px; min-height: 16px; }
+  #lobby .panel, #endscreen .panel, #results .panel, #discon .panel { text-align: center; width: min(560px, 90vw); }
+  .code { font-size: 54px; font-weight: 800; letter-spacing: .25em; color: var(--amber); text-shadow: 0 0 20px rgba(255,160,60,.5); margin: 10px 0; }
+  .status { color: var(--cyan); font-size: 14px; letter-spacing: .12em; margin: 12px 0; }
+  .pulse { animation: pulse 1.4s ease-in-out infinite; } @keyframes pulse { 50% { opacity: .35; } }
+  #endTitle, #resTitle { font-size: 34px; letter-spacing: .3em; font-weight: 800; }
+  #hitmarker { position: fixed; left: 50%; top: 50%; width: 34px; height: 34px; margin: -17px 0 0 -17px; z-index: 6; pointer-events: none; opacity: 0; transition: opacity .12s; }
+  #hitmarker::before, #hitmarker::after { content: ''; position: absolute; left: 50%; top: 0; width: 3px; height: 100%; margin-left: -1.5px; background: linear-gradient(#fff 0 35%, transparent 35% 65%, #fff 65%); transform: rotate(45deg); }
+  #hitmarker::after { transform: rotate(-45deg); }
+  #hitmarker.on { opacity: 1; transition: none; }
+  #hitmarker.shield::before, #hitmarker.shield::after { background: linear-gradient(#5fe8ff 0 35%, transparent 35% 65%, #5fe8ff 65%); }
+  #hitmarker.kill::before, #hitmarker.kill::after { background: linear-gradient(#ff4a3d 0 35%, transparent 35% 65%, #ff4a3d 65%); }
+  #killfeed { position: fixed; top: 30%; width: 100%; text-align: center; z-index: 6; pointer-events: none; }
+  .kpop { font-size: 26px; font-weight: bold; letter-spacing: .25em; color: var(--amber); text-shadow: 0 0 14px rgba(255,150,40,.85); animation: kpop 1.8s ease-out forwards; }
+  .kpop.bad { color: var(--red); text-shadow: 0 0 14px rgba(255,60,40,.85); }
+  .kpop small { display: block; font-size: 14px; color: #fff; letter-spacing: .12em; }
+  @keyframes kpop { 0% { transform: scale(1.8); opacity: 0; } 10% { transform: scale(1); opacity: 1; } 75% { opacity: 1; } 100% { transform: translateY(-40px); opacity: 0; } }
+  #dmgflash { position: fixed; inset: 0; z-index: 4; pointer-events: none; box-shadow: inset 0 0 160px rgba(255,40,10,.9); opacity: 0; transition: opacity .4s; }
+  #dmgflash.shield { box-shadow: inset 0 0 140px rgba(80,200,255,.85); }
+  #dmgflash.on { opacity: 1; transition: none; }
+  #pauseNote { z-index: 20; background: rgba(0,0,0,.6); }
+  #pauseNote .panel { text-align: center; width: min(440px, 90vw); }
+  #results, #discon { z-index: 21; background: rgba(0,0,0,.72); }
+  /* online lobby */
+  #lobby .panel.lb { width: min(860px, 94vw); text-align: left; }
+  #lobby .lb .center { text-align: center; }
+  .lb-net { font-size: 12px; color: var(--dim); letter-spacing: .1em; margin: 6px 0 4px; text-align: center; }
+  .lb-net b { color: var(--cyan); font-weight: 600; }
+  .lb-net b.relay { color: var(--amber); }
+  .lb-players { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+  .lb-card { border: 1px solid var(--line); padding: 10px 12px; background: rgba(30,26,20,.4); min-height: 74px; }
+  .lb-card .who { font-size: 10px; color: var(--dim); letter-spacing: .2em; }
+  .lb-card .nm { font-size: 17px; color: #fff3dc; font-weight: bold; letter-spacing: .1em; margin: 2px 0; overflow-wrap: anywhere; }
+  .lb-card .pk { font-size: 12px; color: #c8bfae; letter-spacing: .06em; }
+  .lb-card .rd { margin-top: 6px; font-size: 12px; letter-spacing: .2em; color: var(--dim); }
+  .lb-card .rd.on { color: #8dffb0; }
+  .lb-card.empty .nm { color: var(--dim); font-weight: 400; font-size: 13px; }
+  .lb-set { font-size: 12px; color: #c8bfae; letter-spacing: .06em; line-height: 1.7; }
+  .lb-set .row { margin: 3px 0; }
+  .lb-set .opt { padding: 5px 10px; font-size: 11px; }
+  .lb-set .opt.ro { cursor: default; opacity: .55; } .lb-set .opt.ro.sel { opacity: 1; }
+  #lbPick .opt { padding: 6px 10px; font-size: 11px; }
+  .lb-chat { margin-top: 12px; border: 1px solid var(--line); background: rgba(5,6,8,.6); }
+  #lbChatLog { height: 96px; overflow-y: auto; padding: 6px 9px; font-size: 12px; line-height: 1.5; color: #e9e2d4; overflow-wrap: anywhere; }
+  #lbChatLog .who { color: var(--amber); margin-right: 6px; } #lbChatLog .me .who { color: var(--cyan); } #lbChatLog .sys { color: var(--dim); }
+  #lbChatIn { width: 100%; box-sizing: border-box; border: 0; border-top: 1px solid var(--line); background: #0b0a08; color: #fff3dc; font: inherit; font-size: 13px; padding: 7px 9px; outline: none; }
+  .lb-actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; align-items: center; margin-top: 14px; }
+  .lb-actions button.go { margin-top: 0; }
+  button.go:disabled { opacity: .4; cursor: default; }
+  button.go.ready { background: #2a3a26; color: #8dffb0; border: 1px solid #4b7a46; }
+  .invite { font-size: 11px; color: var(--dim); margin-top: 6px; overflow-wrap: anywhere; user-select: all; }
+  #iceLabel { font-size: 11px; color: var(--dim); letter-spacing: .1em; margin-left: 10px; }
+  #namePrompt { z-index: 50; }
+  #namePrompt .panel { width: min(460px, 90vw); text-align: center; }
+  @media (max-width: 640px) { .lb-players { grid-template-columns: 1fr; } }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="game"></div>
+<div id="pauseNote" class="overlay hidden">
+  <div class="panel">
+    <div style="font-size:28px;letter-spacing:.45em;color:var(--amber)">PAUSED</div>
+    <div id="pauseOnline" class="hidden" style="font-size:12px;color:var(--cyan);margin-top:8px;letter-spacing:.1em">ONLINE MATCH — THE BATTLE CONTINUES WHILE THIS MENU IS OPEN</div>
+    <button class="go" id="resumeBtn">RESUME</button><br>
+    <button class="go alt" id="changeBtn">CHANGE SHIP</button><br>
+    <button class="go alt hidden" id="leaveMatchBtn">LEAVE MATCH · BACK TO LOBBY</button>
+    <button class="go alt" id="restartBtn">RESTART</button>
+    <div style="margin-top:14px;font-size:12px;color:var(--dim)"><kbd>P</kbd> / <kbd>Esc</kbd> resume</div>
+  </div>
+</div>
+<div id="hitmarker"></div>
+<div id="killfeed"></div>
+<div id="dmgflash"></div>
+
+<div id="menu" class="overlay">
+  <div class="panel">
+    <h1>STARFALL</h1>
+    <div class="sub" id="menuSub">VANGUARD ACCORD vs HOLLOW THRONE — STARFIGHTER COMBAT</div>
+    <h2>THEATER</h2>
+    <div class="row" id="gameSel"></div>
+    <h2>MODE</h2>
+    <div class="row" id="mode"></div>
+    <div id="groundBox" class="hidden">
+      <h2>GAME MODE <small>online: the host picks</small></h2>
+      <div class="row" id="gmode"></div>
+      <h2>SELECT CLASS <small>you can switch class &amp; loadout each time you redeploy</small></h2>
+      <div class="ships" id="gclasses"></div>
+      <h2>LOADOUT <small>primary (top) · sidearm (bottom)</small></h2>
+      <div id="gload"></div>
+      <div class="sub" style="margin-top:10px">CONQUEST: twelve soldiers per side fight over five control points (A–E) — drain the enemy's 150 reinforcements. SIEGE: the Accord attacks A → B → C, then D + E together, against the clock and a limited ticket pool. Skimmer bikes, Bastion hover tanks and Warden Post turrets are yours to use — or spawn straight into one from the deploy screen. Climb the ridges, mesas and relay towers for sniper overlooks.</div>
+    </div>
+    <div id="sfShipBox">
+    <h2>SELECT STARFIGHTER</h2>
+    <div class="ships" id="ships"></div>
+    </div>
+    <div id="mapBox">
+      <h2>BATTLEFIELD <small id="mapNote"></small></h2>
+      <div class="maps" id="maps"></div>
+    </div>
+    <div id="gunnerBox">
+      <h2>TURRET GUNNER <small>WARDEN dorsal turret</small></h2>
+      <div class="row" id="gunner"></div>
+    </div>
+    <div id="assistBox">
+    <h2>AIM ASSIST <small>cannons swivel toward the lead point when it's this close to your nose</small></h2>
+    <div class="row" id="assist"></div>
+    </div>
+    <div id="soloBox">
+      <div id="missionBox">
+      <h2>MISSION <small>CAMPAIGN: 3-phase strike on a world-breaker with AI wingmen · ACE GAUNTLET: five duels vs named aces (both deep space)</small></h2>
+      <div class="row" id="mission"></div>
+      </div>
+      <h2>DIFFICULTY</h2>
+      <div class="row" id="diff"></div>
+      <div id="countBox">
+      <h2>HOSTILES PER WAVE</h2>
+      <div class="row" id="count"></div>
+      </div>
+      <button class="go" id="start">LAUNCH</button>
+    </div>
+    <div id="onlineBox" class="hidden">
+      <h2>CALLSIGN <small><button class="sm" id="iceBtn" title="Online settings: TURN relay / ICE servers">⚙ ONLINE SETTINGS</button><span id="iceLabel"></span></small></h2>
+      <div class="row"><input class="txt" id="nameIn" maxlength="14" spellcheck="false"></div>
+      <h2 id="hostHead">HOST A DUEL <small>you pick the battlefield &amp; kill limit</small></h2>
+      <div class="row" id="ktw"></div>
+      <div class="row hidden" id="gmatch"></div>
+      <button class="go" id="hostBtn">HOST</button>
+      <h2 id="joinHead">JOIN A DUEL</h2>
+      <div class="row"><input class="txt" id="codeIn" placeholder="ABCD-12" maxlength="8" spellcheck="false" autocomplete="off"><button class="sm" id="joinBtn">JOIN</button></div>
+      <div class="err" id="onlineErr"></div>
+    </div>
+    <div class="keys" id="sfKeys">
+      <div><kbd>W</kbd>/<kbd>S</kbd> nose up / nose down</div>
+      <div><kbd>A</kbd>/<kbd>D</kbd> yaw left / right &nbsp; <kbd>Q</kbd>/<kbd>E</kbd> roll left / right</div>
+      <div><kbd>Shift</kbd>/<kbd>Ctrl</kbd> throttle up/down &nbsp; <kbd>X</kbd> match target speed</div>
+      <div><kbd>Tab</kbd> or <kbd>B</kbd> boost &nbsp; <kbd>Space</kbd> fire lasers (watch heat)</div>
+      <div>Put the reticle on the ◇ lead pip to hit</div>
+      <div><b>Mouse:</b> click to capture, move to look around (doesn't steer) &nbsp; <kbd>V</kbd> recentre view</div>
+      <div>Hold right mouse or <kbd>F</kbd> padlock view on your target</div>
+      <div><kbd>Z</kbd> (or <kbd>Ctrl</kbd>+<kbd>S</kbd>) air brake &nbsp; double-tap <kbd>Q</kbd>/<kbd>E</kbd> evasive roll</div>
+      <div><kbd>T</kbd> cycle target &nbsp; <kbd>C</kbd> camera &nbsp; <kbd>G</kbd> gunner mode</div>
+      <div><b>Gunner:</b> mouse aims turret, click/hold fires</div>
+      <div><kbd>P</kbd>/<kbd>Esc</kbd> pause &nbsp; <kbd>R</kbd> restart (solo) &nbsp; <kbd>M</kbd> mute</div>
+    </div>
+    <div class="keys hidden" id="groundKeys">
+      <div>Click the battlefield to capture the mouse; mouse looks around</div>
+      <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Shift</kbd> sprint &nbsp; <kbd>Z</kbd>/<kbd>Ctrl</kbd> crouch (toggle) — while sprinting: slide</div>
+      <div><kbd>Space</kbd> jump · at low cover: vault · hold at a ledge (≤2.2 m): climb · in the air: jump-jet burst</div>
+      <div>Left click or <kbd>F</kbd> fire &nbsp; <kbd>C</kbd>/right mouse (hold): aim — scopes: hold <kbd>Shift</kbd> to steady your breath</div>
+      <div><kbd>1</kbd>/<kbd>2</kbd> or mouse wheel: primary / sidearm &nbsp; <kbd>R</kbd> reload cells &nbsp; <kbd>G</kbd> thermal grenade &nbsp; <kbd>V</kbd>/<kbd>Alt</kbd> swap shoulder</div>
+      <div><kbd>X</kbd> enter / exit vehicles · take a dropped weapon · hold at a supply crate to resupply</div>
+      <div><b>Vehicles:</b> <kbd>WASD</kbd> drive · mouse aims · LMB fire · RMB/<kbd>C</kbd> zoom · <kbd>Shift</kbd> Skimmer boost</div>
+      <div>Points: drain the owner's ring to neutral, then capture — more allies = faster (up to 3x); any enemy freezes it</div>
+      <div><b>Heroes:</b> earn 700 battle points then press <kbd>H</kbd> — LMB combo · <kbd>C</kbd>/RMB guard · <kbd>Q</kbd> dash · <kbd>E</kbd> slam</div>
+      <div><b>Streaks:</b> 3 kills <kbd>4</kbd> recon pulse &nbsp; 5 kills hold <kbd>5</kbd> orbital strike (release/click to call)</div>
+      <div><kbd>Tab</kbd> (hold) roster &nbsp; <kbd>M</kbd> mute &nbsp; <kbd>Esc</kbd>/<kbd>P</kbd> menu (online matches keep running)</div>
+    </div>
+  </div>
+</div>
+
+<div id="lobby" class="overlay hidden">
+  <div class="panel lb">
+    <div class="center">
+      <h2 id="lobbyTitle" style="margin-top:0">HOSTING DUEL</h2>
+      <div id="lobbyCodeBox">
+        <div style="font-size:12px;color:var(--dim);letter-spacing:.15em">SHARE THIS CODE — OR SEND THE INVITE LINK</div>
+        <div class="code" id="lobbyCode">····-··</div>
+        <button class="sm" id="copyBtn">COPY CODE</button> <button class="sm" id="inviteBtn">COPY INVITE LINK</button>
+        <div class="invite" id="inviteText"></div>
+      </div>
+      <div class="status pulse" id="lobbyStatus">Contacting relay…</div>
+      <div class="err" id="lobbyErr"></div>
+      <div id="lobbyErrHelp" class="hidden"><button class="sm" id="lobbyIceBtn">⚙ OPEN ONLINE SETTINGS</button></div>
+      <div class="lb-net" id="lobbyNet"></div>
+    </div>
+    <div id="lobbyRoom" class="hidden">
+      <div class="lb-players"><div class="lb-card" id="lbMe"></div><div class="lb-card" id="lbThem"></div></div>
+      <h2>MATCH SETTINGS <small id="lbSetNote"></small></h2>
+      <div class="lb-set" id="lbSettings"></div>
+      <h2 id="lbPickHead">YOUR STARFIGHTER</h2>
+      <div id="lbPick"></div>
+      <div class="lb-chat"><div id="lbChatLog"></div><input id="lbChatIn" maxlength="120" spellcheck="false" autocomplete="off" placeholder="Chat — type and press Enter"></div>
+      <div class="lb-actions">
+        <button class="go alt" id="lbReady">READY</button>
+        <button class="go" id="lbStart" disabled>START</button>
+      </div>
+      <div class="status" id="lbHint" style="text-align:center;font-size:12px"></div>
+    </div>
+    <div class="center"><button class="go alt" id="lobbyCancel">LEAVE</button></div>
+  </div>
+</div>
+
+<div id="namePrompt" class="overlay hidden">
+  <div class="panel">
+    <h2 style="margin-top:0">JOINING <span id="npCode"></span></h2>
+    <div style="font-size:12px;color:var(--dim);margin-bottom:10px">PICK A CALLSIGN YOUR FRIEND WILL SEE</div>
+    <input class="txt" id="npName" maxlength="14" spellcheck="false" autocomplete="off" style="width:220px">
+    <br><button class="go" id="npJoin">JOIN</button><br><button class="go alt" id="npCancel">CANCEL</button>
+  </div>
+</div>
+
+<div id="endscreen" class="overlay hidden">
+  <div class="panel">
+    <div id="endTitle">MISSION OVER</div>
+    <p id="endStats"></p>
+    <button class="go" id="again">FLY AGAIN</button><br><button class="go alt" id="changeBtn2">CHANGE SHIP</button>
+  </div>
+</div>
+
+<div id="results" class="overlay hidden">
+  <div class="panel">
+    <div id="resTitle">VICTORY</div>
+    <p id="resStats"></p>
+    <button class="go" id="rematchBtn">BACK TO LOBBY</button><br>
+    <div class="status" id="rematchStatus"></div>
+    <button class="go alt" id="leaveBtn">LEAVE</button>
+  </div>
+</div>
+
+<div id="discon" class="overlay hidden">
+  <div class="panel">
+    <div style="font-size:26px;letter-spacing:.3em;color:var(--red)" id="disconTitle">RIVAL DISCONNECTED</div>
+    <p id="disconMsg" style="color:var(--dim)"></p>
+    <button class="go" id="disconBtn">BACK TO MENU</button>
+  </div>
+</div>
+
+<script type="module" src="./main.js"></script>
+</body>
+</html>
