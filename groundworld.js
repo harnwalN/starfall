@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { buildSoldierMesh } from './soldier.js';
+import { buildingMethods } from './groundbuild.js';
 
 // ---------------------------------------------------------------------------
 // Seeded PRNG + deterministic noise
@@ -83,11 +84,13 @@ export class GroundLayout {
     this.decor = [];     // non-box decorative shapes { type, ... }
     this.colliders = []; // [{min, max}] (the colliding boxes)
     this._noiseOff = [this.rng() * 1000, this.rng() * 1000];
+    this._initV3();
     this._defineZones();
     this._buildHeights();
     this._buildStructures();
     this._buildProps();
     this._buildGrid();
+    this._buildNavGraph();
   }
 
   // ------------------------------------------------------------ terrain ----
@@ -153,6 +156,15 @@ export class GroundLayout {
     for (const s of [1, -1]) this.zones.push({ kind: 'rect', x0: -136, x1: 136, z0: s > 0 ? 252 : -342, z1: s > 0 ? 342 : -252, f: 22, level: this._rawH(0, s * BASE_Z) });
     // flat mesa tops
     for (const m of [1, -1]) this.zones.push({ kind: 'circle', x: -250 * m, z: 70 * m, r: 24, f: 8, level: this._rawH(-250 * m, 70 * m) });
+    // v3: the outpost district between B and C, scattered hangars + flank bunkers (flat building pads)
+    this._districtLevel = this._rawH(-116, 4);
+    this.zones.push({ kind: 'rect', x0: -142, x1: -90, z0: -20, z1: 28, f: 10, level: this._districtLevel });
+    this._hangarLevel = [this._rawH(-122, 128), this._rawH(122, -128)];
+    this._bunkerLevel = [this._rawH(-214, -20), this._rawH(214, 20)];
+    for (const m of [1, -1]) {
+      this.zones.push({ kind: 'circle', x: -122 * m, z: 128 * m, r: 15, f: 8, level: this._hangarLevel[m > 0 ? 0 : 1] });
+      this.zones.push({ kind: 'circle', x: -214 * m, z: -20 * m, r: 9, f: 6, level: this._bunkerLevel[m > 0 ? 0 : 1] });
+    }
     this._pointDefs = P;
   }
 
@@ -295,12 +307,25 @@ export class GroundLayout {
     this._frame(-170, 12, 0, lv('B')); this._commsArray();
     this._frame(0, 0, 0, lv('C')); this._crashSite();
     this._frame(170, -12, 0, lv('D')); this._temple();
-    this._frame(0, -170, 0, lv('E')); this._bunkers();
+    this._frame(0, -170, 0, lv('E'));
+    this._cluster = this.perchClusters.length; this.perchClusters.push({ id: this._cluster, name: 'BUNKER LINE', x: 0, z: -170, r: 24 });
+    this._bunkers();
+    this._cluster = -1;
     this._ridges();
     this._tunnels();
-    for (const m of [1, -1]) { this._frame(-170 * m, 95 * m, m > 0 ? 0 : 2, this._minTerrain(-170 * m - 26, 95 * m - 8, -170 * m + 26, 95 * m + 8)); this._towerPair(); }
+    for (const m of [1, -1]) {
+      this._cluster = this.perchClusters.length; this.perchClusters.push({ id: this._cluster, name: 'RELAY TOWERS', x: -170 * m, z: 95 * m, r: 26 });
+      this._frame(-170 * m, 95 * m, m > 0 ? 0 : 2, this._minTerrain(-170 * m - 26, 95 * m - 8, -170 * m + 26, 95 * m + 8)); this._towerPair(m > 0 ? 'TW' : 'TE');
+      this._cluster = -1;
+    }
     for (const m of [1, -1]) { this._frame(0, 92 * m, m > 0 ? 0 : 2, this.heightAt(22, 92 * m) - 0.36); this._trenchBridge(); }
-    for (const m of [1, -1]) { this._frame(-250 * m, 70 * m, m > 0 ? 0 : 2, this.heightAt(-250 * m, 70 * m)); this._mesaNest(); }
+    for (const m of [1, -1]) {
+      this._cluster = this.perchClusters.length; this.perchClusters.push({ id: this._cluster, name: 'MESA NEST', x: -250 * m, z: 70 * m, r: 18 });
+      this._frame(-250 * m, 70 * m, m > 0 ? 0 : 2, this.heightAt(-250 * m, 70 * m)); this._mesaNest();
+      this._cluster = -1;
+    }
+    this._district(-116, 4);
+    this._scattered();
     this._laneCover();
     this._scatterRocks();
   }
@@ -591,7 +616,7 @@ export class GroundLayout {
   }
 
   // ---- E: bunker line ----
-  _bunker(cx, cz, rot) {
+  _bunker(cx, cz, rot, tag = null) {
     const save = this.F;
     const [wx, wz] = this._tx(cx, cz);
     this._frame(wx, wz, (save.rot + rot) % 4, save.y);
@@ -619,12 +644,13 @@ export class GroundLayout {
     this.L(0, 3.18, 3, 0.04, 2.6, 0.1, LAMP.amber, 1);
     this.L(0, -3.18, 3, 0.04, 2.6, 0.1, LAMP.amber);
     this.L(0, 4.01, 1.6, 0.04, 2.45, 0.1, LAMP.red);
+    if (tag) this._bunkerNodes(tag);
     this.F = save;
   }
   _bunkers() {
     this._pedestal();
-    this._bunker(-15, -3, 0);
-    this._bunker(15, 3, 2);
+    this._bunker(-15, -3, 0, 'BKE1');
+    this._bunker(15, 3, 2, 'BKE2');
     const SB = 'sandbag';
     this.B(-4, 8, 6, 0.9, 0, 1.0, SB);
     this.B(4.5, 10.5, 5, 0.9, 0, 1.0, SB);
@@ -691,11 +717,15 @@ export class GroundLayout {
     this.stairs(-1.2, 0, -1, 0, 1.8, 3.6, M, 4.4, 0.33);
     this.L(4.62, 0, 0.04, 3, 6.2, 0.15, LAMP.cyan);
     this._decor({ type: 'antenna', lx: 3.5, lz: 1.8, ly: 8.0, h: 6, color: LAMP.red });
+    if (this._towerTag) this._towerNodes(this._towerTag + (lx < 0 ? 'a' : 'b'));
     this.F = save;
   }
-  _towerPair() {
+  _towerPair(tag) {
+    this._towerTag = tag;
     this._relayTower(-16, 0);
     this._relayTower(16, 2);
+    this._towerTag = null;
+    if (tag) for (let x = -10.5; x <= 10.6; x += 3) this._node(x, 8.0, 0, 'bridge', { bld: tag + 'br', perch: [0, x < 0 ? -1 : 1], perchKind: 'bridge' });
     // sky-bridge between the two roofs (deck top 8.0 above the frame base) + rails
     this.B(0, 0, 24, 2.2, 7.7, 0.3, 'metal');
     this.B(0, 1.15, 24, 0.12, 8.0, 0.95, 'darkmetal');
@@ -718,6 +748,11 @@ export class GroundLayout {
     this.B(-6, 8, 6, 0.9, 0, 1.0, SB); this.B(-2, 11, 0.9, 5, 0, 1.0, SB);
     this.B(0, 0, 3, 3, 0, 2.2, 'metal'); this.L(1.52, 0, 0.04, 1.6, 1.6, 0.12, LAMP.amber, 1);
     this._decor({ type: 'antenna', lx: 0, lz: 0, ly: 2.2, h: 5, color: LAMP.amber });
+    // sniper perches behind the sandbags (reachable over the mesa ramps on foot)
+    this._node(8, 0, -4.8, 'nest', { bld: null, perch: [0, -1], perchKind: 'nest' });
+    this._node(9.8, 0, -2, 'nest', { bld: null, perch: [1, 0], perchKind: 'nest' });
+    this._node(-6, 0, 6.8, 'nest', { bld: null, perch: [0, 1], perchKind: 'nest' });
+    this._node(-0.8, 0, 11, 'nest', { bld: null, perch: [1, 0], perchKind: 'nest' });
   }
 
   // ---- rocky ridges separating lanes (sightline breakers) — authored for x=-85, mirrored ----
@@ -780,7 +815,8 @@ export class GroundLayout {
   _laneCover() {
     const types = ['low', 'low', 'tall', 'crates', 'barricade', 'wreck', 'container', 'rocks', 'pillar', 'low', 'tall'];
     const avoid = [[0, 170, 30], [-170, 12, 30], [0, 0, 26], [170, -12, 30], [0, -170, 32],
-      [-170, 95, 30], [170, -95, 30], [0, 92, 8], [0, -92, 8], [-250, 70, 62], [250, -70, 62], [-85, 72, 34], [85, -72, 34]];
+      [-170, 95, 30], [170, -95, 30], [0, 92, 8], [0, -92, 8], [-250, 70, 62], [250, -70, 62], [-85, 72, 34], [85, -72, 34],
+      [-116, 4, 41], [116, -4, 41], [-122, 128, 22], [122, -128, 22], [-214, -20, 17], [214, 20, 17]];
     const clear = (x, z) => {
       for (const [ax, az, ar] of avoid) if (Math.hypot(x - ax, z - az) < ar) return false;
       if (Math.abs(z) < 22 && Math.abs(x) < 64) return false;           // crash site
@@ -863,7 +899,16 @@ export class GroundLayout {
     const rng = mulberry32((this.seed * 97 + 13) >>> 0);
     this.props = []; this.emplacements = []; this.pointPads = [];
     if (!this.pads) this.pads = [];
-    this._reserved = [];
+    this._reserved = [[-116, 4, 27], [-122, 128, 14], [122, -128, 14], [-214, -20, 13], [214, 20, 13]];
+    // destructible building panels (boards / doors / partitions) come first: deterministic ids 0..n-1
+    for (const pn of this._panels) {
+      const c = pn.collider;
+      this.colliders.push(c);
+      const p = { id: this.props.length, kind: 'panel', collider: c, x: (c.min.x + c.max.x) / 2, z: (c.min.z + c.max.z) / 2, y: c.min.y,
+        sx: c.max.x - c.min.x, sy: c.max.y - c.min.y, sz: c.max.z - c.min.z, tint: pn.tint };
+      c.propRef = p;
+      this.props.push(p);
+    }
     for (const pd of this.pads) this._reserved.push([pd.x, pd.z, pd.type === 'BASTION' ? 6 : 3.5]);
     for (const cp of this.controlPoints) this._reserved.push([cp.position.x, cp.position.z, 3.2]);
     for (const t of ['blue', 'red']) for (const sp of this._spawns[t]) this._reserved.push([sp.position.x, sp.position.z, 2]);
@@ -1154,6 +1199,7 @@ export class GroundLayout {
   }
 }
 const _tmpN = new THREE.Vector3(), _tmpD = new THREE.Vector3();
+Object.assign(GroundLayout.prototype, buildingMethods);
 
 // ===========================================================================
 // Rendering helpers
@@ -1173,6 +1219,8 @@ const MATS = {
   barrel: { color: 0x9a3a26, tex: 'crate', rough: 0.7, metal: 0.3 },
   sandbag: { color: 0x9e8a64, tex: 'sand', rough: 1.0, metal: 0.0 },
   hazard: { color: 0xffffff, tex: 'hazard', rough: 0.7, metal: 0.2 },
+  adobe: { color: 0xb88c62, tex: 'concrete', rough: 0.98, metal: 0.0 },
+  plank: { color: 0x7a5a3c, tex: 'crate', rough: 0.85, metal: 0.05 },
 };
 
 function makeCanvas(S) { const cv = document.createElement('canvas'); cv.width = cv.height = S; return cv; }
@@ -1483,6 +1531,9 @@ export class GroundWorld {
     this.resolveCollision = L.resolveCollision;
     this.raycast = L.raycast;
     this.lineOfSight = L.lineOfSight;
+    this.ladders = L.ladders || [];
+    this.ziplines = L.ziplines || [];
+    this.storm = 0;
     this.time = 0;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -1519,6 +1570,8 @@ export class GroundWorld {
     this._buildTerrain();
     this._buildOuter();
     this._buildStructures();
+    this._buildTraversal();
+    this._buildDecals();
     this._buildScatter();
     this._buildDust();
     this._buildPoints();
@@ -1966,6 +2019,70 @@ export class GroundWorld {
     this.dust = new THREE.Points(g, mat);
     this.dust.frustumCulled = false; this.dust.renderOrder = 9;
     this.scene.add(this.dust);
+  }
+
+  // ------------------------------------------- v3: ladders, ziplines, decals, storm ----
+  _buildTraversal() {
+    const parts = [], glow = [];
+    const box = (arr, w, h, d, x, y, z, ry = 0) => { const g = new THREE.BoxGeometry(w, h, d); if (ry) g.rotateY(ry); g.translate(x, y, z); arr.push(g.index ? g.toNonIndexed() : g); };
+    for (const L of this.ladders) {
+      const tx = -L.nz, tz = L.nx, ry = Math.atan2(L.nx, L.nz);
+      const ox = L.x + L.nx * 0.08, oz = L.z + L.nz * 0.08, h = L.y1 - L.y0 + 0.9;
+      for (const sd of [-0.42, 0.42]) box(parts, 0.07, h, 0.07, ox + tx * sd, L.y0 + h / 2, oz + tz * sd, ry);
+      for (let y = L.y0 + 0.3; y < L.y1 + 0.05; y += 0.32) box(parts, 0.84, 0.05, 0.05, ox, y, oz, ry);
+    }
+    for (const Z of this.ziplines) {
+      const a = new THREE.Vector3(...Z.a), b = new THREE.Vector3(...Z.b), d = b.clone().sub(a), len = d.length();
+      const cyl = new THREE.CylinderGeometry(0.03, 0.03, len, 5);
+      cyl.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.clone().normalize()));
+      cyl.translate((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
+      parts.push(cyl.toNonIndexed());
+      const gy = this.heightAt(b.x, b.z);
+      box(parts, 0.25, b.y - gy + 0.3, 0.25, b.x, (b.y + gy) / 2 + 0.15, b.z);
+      box(glow, 0.3, 0.12, 0.3, a.x, a.y + 0.15, a.z); box(glow, 0.3, 0.12, 0.3, b.x, b.y + 0.4, b.z);
+    }
+    const strip = (arr) => arr.map((g) => { for (const k of Object.keys(g.attributes)) if (k !== 'position' && k !== 'normal') g.deleteAttribute(k); return g; });
+    if (parts.length) {
+      const m = new THREE.Mesh(mergeGeometries(strip(parts)), new THREE.MeshStandardMaterial({ color: 0x3e4045, metalness: 0.6, roughness: 0.45 }));
+      m.castShadow = true; this.scene.add(m); this.traversalMesh = m;
+    }
+    if (glow.length) { const m = new THREE.Mesh(mergeGeometries(strip(glow)), new THREE.MeshBasicMaterial({ color: 0xffa040, toneMapped: false })); this.scene.add(m); }
+  }
+  _buildDecals() {
+    const cv = makeCanvas(64), c = cv.getContext('2d');
+    const g = c.createRadialGradient(32, 32, 2, 32, 32, 30);
+    g.addColorStop(0, 'rgba(10,8,6,0.95)'); g.addColorStop(0.45, 'rgba(25,18,12,0.6)'); g.addColorStop(1, 'rgba(30,20,12,0)');
+    c.fillStyle = g; c.fillRect(0, 0, 64, 64);
+    const mat = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(cv), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, toneMapped: false });
+    this.decalN = 360; this._decalI = 0;
+    this.decals = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), mat, this.decalN);
+    this.decals.count = 0; this.decals.frustumCulled = false; this.decals.renderOrder = 2;
+    this.decals.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.scene.add(this.decals);
+  }
+  /** Scorch / bolt-impact decal on a surface (ring buffer). */
+  addDecal(pos, normal, size = 0.35) {
+    if (!this.decals || !normal) return;
+    _q1.setFromUnitVectors(_v3.set(0, 0, 1), normal);
+    _v2.copy(pos).addScaledVector(normal, 0.02);
+    const sz = size * (0.8 + Math.random() * 0.5);
+    _m4.compose(_v2, _q1, _s1.set(sz, sz, 1));
+    this.decals.setMatrixAt(this._decalI, _m4);
+    this._decalI = (this._decalI + 1) % this.decalN;
+    this.decals.count = Math.min(this.decalN, this.decals.count + 1);
+    this.decals.instanceMatrix.needsUpdate = true;
+  }
+  /** Sandstorm amount 0..1: thick ochre fog, stronger dust. */
+  setStorm(k) {
+    k = Math.max(0, Math.min(1, k || 0));
+    if (Math.abs(k - this.storm) < 0.002 && k !== 0) return;
+    this.storm = k;
+    this.scene.fog.density = this.fogDensity * (1 + 13 * k);
+    _col.setHex(this.fogHex).lerp(new THREE.Color(0xb98a5a), k);
+    this.scene.fog.color.copy(_col);
+    if (this.scene.background && this.scene.background.isColor) this.scene.background.copy(_col);
+    if (this.skyGroup) this.skyGroup.visible = k < 0.85;
+    if (this.dust) this.dust.material.uniforms.uScale.value = 800 * (1 + 2.5 * k);
   }
 
   // ----------------------------------------------------- control points ----

@@ -368,3 +368,66 @@ export class Audio {
     this.warnGain.gain.setTargetAtTime(m * (warn ? 0.045 : 0), t, 0.01);
   }
 }
+
+// ---------- ground assault v3 (appended): new weapon voices, gadgets, traversal, revives, events, sandstorm muffle ----------
+const GA3_VOICES = {
+  plasma: { f0: 520, f1: 180, dur: 0.12, a: 'sawtooth', b: 'triangle', lp: 1600, g: 0.07, n: 700, hiss: 1 },
+  pulse: { f0: 980, f1: 160, dur: 0.09, a: 'square', b: 'sawtooth', lp: 2600, g: 0.11, n: 1600 },
+  rail: { f0: 4200, f1: 300, dur: 0.18, a: 'triangle', b: 'square', lp: 9000, g: 0.13, n: 6000, crack: 1 },
+  ion: { f0: 260, f1: 1400, dur: 0.5, a: 'sawtooth', b: 'sine', lp: 3000, g: 0.12, n: 900 },
+  arclance: { f0: 1800, f1: 90, dur: 0.5, a: 'sawtooth', b: 'square', lp: 6000, g: 0.16, n: 3000, crack: 1 },
+};
+const _ga3Blaster = Audio.prototype.blaster;
+Audio.prototype.blaster = function (cls = 'TROOPER', vol = 1, team = 'blue', charge = 1) {
+  const q = GA3_VOICES[cls];
+  if (!q) return _ga3Blaster.call(this, cls, vol, team, charge);
+  if (!this.ctx || this.muted || vol <= 0.01) return;
+  const c = this.ctx, t = c.currentTime;
+  this._gLast = this._gLast || {};
+  const key = cls + (vol > 0.6 ? 'L' : 'R');
+  if (t - (this._gLast[key] || 0) < 0.035) return;
+  this._gLast[key] = t;
+  const k = team === 'red' ? 0.86 : 1, jit = 0.94 + Math.random() * 0.12;
+  const o = c.createOscillator(); o.type = q.a;
+  o.frequency.setValueAtTime(q.f0 * k * jit, t); o.frequency.exponentialRampToValueAtTime(q.f1 * k, t + q.dur);
+  const o2 = c.createOscillator(); o2.type = q.b;
+  o2.frequency.setValueAtTime(q.f0 * 0.5 * k, t); o2.frequency.exponentialRampToValueAtTime(q.f1 * 0.6 * k, t + q.dur);
+  const f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.setValueAtTime(q.lp, t); f.frequency.exponentialRampToValueAtTime(300, t + q.dur);
+  const g = c.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(q.g * vol, t + 0.005); g.gain.exponentialRampToValueAtTime(0.001, t + q.dur);
+  const g2 = c.createGain(); g2.gain.value = 0.3;
+  o.connect(f); o2.connect(g2).connect(f); f.connect(g).connect(this.out);
+  o.start(t); o2.start(t); o.stop(t + q.dur + 0.02); o2.stop(t + q.dur + 0.02);
+  this._burst({ dur: q.hiss ? 0.16 : 0.04, freq: q.n, type: 'bandpass', gain: (q.hiss ? 0.22 : 0.18) * vol, q: q.hiss ? 0.6 : 1.2 });
+  if (q.crack) this._burst({ dur: 0.08, freq: 7000, type: 'highpass', gain: 0.2 * vol });
+};
+Object.assign(Audio.prototype, {
+  /** Sandstorm: lowpass the whole mix + a wind bed (k 0..1). */
+  setMuffle(k = 0) {
+    if (!this.ctx || !this.master) return;
+    const c = this.ctx, t = c.currentTime;
+    if (!this._muff) {
+      if (k < 0.01) return;
+      const f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 20000;
+      try { this.master.disconnect(); } catch (_) { /* ignore */ }
+      this.master.connect(f).connect(c.destination);
+      const n = this._noiseSrc(true), wf = c.createBiquadFilter(); wf.type = 'bandpass'; wf.frequency.value = 420; wf.Q.value = 0.5;
+      const wg = c.createGain(); wg.gain.value = 0;
+      n.connect(wf).connect(wg).connect(c.destination); n.start();
+      this._muff = { f, wg, wf, k: 0 };
+    }
+    const M = this._muff;
+    if (Math.abs(k - M.k) < 0.01) return;
+    M.k = k;
+    M.f.frequency.setTargetAtTime(20000 * Math.pow(1 - 0.92 * k, 2.2) + 600 * k, t, 0.3);
+    M.wg.gain.setTargetAtTime(this.muted ? 0 : 0.09 * k, t, 0.4);
+    M.wf.frequency.setTargetAtTime(380 + 160 * Math.sin(t * 0.7), t, 0.5);
+  },
+  dodge() { this._burst({ dur: 0.32, freq: 900, type: 'bandpass', gain: 0.22, q: 1.2, sweepTo: 260 }); this._blip(140, 0.12, 0.08, 'triangle', 80, 0.25); },
+  zipline() { this._blip(1800, 0.05, 0.06, 'square'); this._burst({ dur: 1.2, freq: 2400, type: 'bandpass', gain: 0.12, q: 6, sweepTo: 3600, attack: 0.1 }); },
+  grappleFire(v = 0.7) { this._blip(1200, 0.08, 0.1 * v, 'square', 400); this._burst({ dur: 0.5, freq: 1800, type: 'bandpass', gain: 0.18 * v, q: 4, sweepTo: 600 }); },
+  ionCharge(v = 0.7) { this._blip(220, 0.4, 0.1 * v, 'sawtooth', 1600); this._burst({ dur: 0.45, freq: 3000, type: 'bandpass', gain: 0.15 * v, q: 8, sweepTo: 900 }); },
+  ionZap(v = 0.6) { this._burst({ dur: 0.6, freq: 4200, type: 'bandpass', gain: 0.4 * v, q: 5, sweepTo: 900 }); this._blip(90, 0.5, 0.15 * v, 'square', 60); },
+  barrierUp(v = 0.6) { [330, 495, 660].forEach((f, i) => this._blip(f, 0.25, 0.06 * v, 'sine', f * 1.5, i * 0.05)); this._burst({ dur: 0.4, freq: 1500, type: 'bandpass', gain: 0.12 * v, q: 3 }); },
+  reviveChime() { [523, 784, 1046].forEach((f, i) => this._blip(f, 0.22, 0.09, 'triangle', null, i * 0.08)); },
+  siren() { for (let i = 0; i < 3; i++) this._blip(520, 0.45, 0.07, 'sawtooth', 880, i * 0.5); },
+});

@@ -30,13 +30,13 @@ const DEFAULT_ICE = [
 const ICE_KEY = 'starfall-ice';
 export const NET_VERSION = 2;
 /** Bump on every deploy that changes gameplay or the protocol — peers on different builds refuse to play. */
-export const BUILD_VERSION = '2026.12.04-n2';
+export const BUILD_VERSION = '2026.12.10-g3';
 
 // incoming message types that carry a sender timestamp `t` and feed a timing stream
-const STREAM_OF = { state: 'state', g_state: 'state', g_snap: 'snap', g_veh: 'veh' };
+const STREAM_OF = { state: 'state', g_state: 'state', d_state: 'state', g_snap: 'snap', g_veh: 'veh' };
 const STREAM_INTERVAL = { state: 1000 / 30, snap: 1000 / 15, veh: 1000 / 20 };
 // types that the debug loss simulator may drop (everything else models the reliable channel: delayed, in order)
-const LOSSY = new Set(['state', 'g_state', 'g_snap', 'g_veh']);
+const LOSSY = new Set(['state', 'g_state', 'd_state', 'g_snap', 'g_veh']);
 
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 const r = (x, d) => { const m = 10 ** d; return Math.round((+x || 0) * m) / m; };

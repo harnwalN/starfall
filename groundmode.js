@@ -6,7 +6,8 @@ import { ORBITAL } from './heroes.js';
 import { GroundWorld } from './groundworld.js';
 import { Battle, SIEGE } from './infantry.js';
 import { GroundHUD } from './groundhud.js';
-import { WEAPONS, LOADOUTS, SIGHTS, sanitizeLoadout } from './weapons.js';
+import { WEAPONS, LOADOUTS, SIGHTS, sanitizeLoadout, THROWABLES, GADGETS } from './weapons.js';
+import { REVIVE } from './gadgets.js';
 import { VEHICLES, VWEAPONS } from './vehicles.js';
 import { RowDeltaEncoder, RowDeltaDecoder, PoseHistory, validateHit } from './netsync.js';
 
@@ -15,7 +16,7 @@ const TEAM_HEX = { blue: '#44ccff', red: '#ff5533' };
 const CLASS_ORDER = ['TROOPER', 'HEAVY', 'SCOUT'];
 const RESPAWN_S = 5;
 const STATE_MS = 1000 / 30, SNAP_MS = 1000 / 15, VEH_MS = 50;
-const SNAP_KEYS = ['points', 'tickets', 'pd', 'sg', 'winner']; // sent only when changed
+const SNAP_KEYS = ['points', 'tickets', 'pd', 'sg', 'winner', 'evs']; // sent only when changed
 const r2 = (x) => Math.round((+x || 0) * 100) / 100;
 const v3 = (a) => new THREE.Vector3(+a[0] || 0, +a[1] || 0, +a[2] || 0);
 const arr3 = (v) => [r2(v.x), r2(v.y), r2(v.z)];
@@ -179,7 +180,9 @@ class GroundMatch {
       .gm-end .t { font-size: 34px; letter-spacing: .3em; font-weight: 800; }
       .gm-pause .note { font-size: 12px; color: var(--cyan); margin-top: 8px; letter-spacing: .1em; }
       .gm-pause .keys { columns: 1; text-align: left; display: inline-block; font-size: 12px; }
-      .gm-load { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; text-align: left; }
+      .gm-load { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; text-align: left; }
+      .gm-load .w.thr { border-color: #5a4c34; border-style: dotted; }
+      .gm-death .revive { color: #8dffb0; font-size: 13px; letter-spacing: .2em; margin: 6px 0; min-height: 16px; }
       .gm-load .w { border: 1px solid var(--line); padding: 6px 8px; cursor: pointer; background: rgba(30,26,20,.4); font-size: 11px; }
       .gm-load .w.sel { border-color: var(--amber); background: rgba(255,179,71,.1); box-shadow: inset 0 0 0 1px var(--amber); }
       .gm-load .w.side { border-style: dashed; }
@@ -203,10 +206,11 @@ class GroundMatch {
       <button class="go" data-a="resume">RESUME</button><br>
       <button class="go alt" data-a="leave">LEAVE BATTLE</button>
       <div class="keys"><div><kbd>WASD</kbd> move · <kbd>Shift</kbd> sprint · <kbd>Z</kbd>/<kbd>Ctrl</kbd> crouch (while sprinting: slide)</div>
-      <div><kbd>Space</kbd> jump · at a ledge: vault / climb (hold) · in the air: jet burst</div>
+      <div><kbd>Space</kbd> jump · at a ledge: vault / climb · in the air: jet burst · <kbd>Alt</kbd> or double-tap a direction: dodge roll</div>
       <div>LMB or <kbd>F</kbd> fire · <kbd>C</kbd>/RMB aim (scoped: hold <kbd>Shift</kbd> to steady) · <kbd>R</kbd> reload</div>
-      <div><kbd>1</kbd>/<kbd>2</kbd> or wheel: primary / sidearm · <kbd>V</kbd>/<kbd>Alt</kbd> swap shoulder · <kbd>G</kbd> grenade</div>
-      <div><kbd>X</kbd> enter/exit vehicle · take dropped weapon · hold at supply crate</div>
+      <div><kbd>1</kbd>/<kbd>2</kbd> or wheel: primary / sidearm · <kbd>3</kbd> class gadget · <kbd>G</kbd> grenade / tripmine · <kbd>V</kbd> swap shoulder</div>
+      <div>Ladders: walk into them (<kbd>X</kbd> at the top to climb down) · <kbd>X</kbd> grab a zipline (fire while riding, <kbd>Space</kbd> lets go)</div>
+      <div><kbd>X</kbd> enter/exit vehicle · take dropped weapon · hold at supply crate · hold on a downed ally to revive</div>
       <div>Vehicles: <kbd>WASD</kbd> drive · mouse aim · LMB fire · RMB/<kbd>C</kbd> zoom · <kbd>Shift</kbd> boost (Skimmer)</div>
       <div><kbd>H</kbd> become hero (700 battle pts) · <kbd>4</kbd> recon pulse (3 kills) · hold <kbd>5</kbd> orbital strike (5 kills)</div>
       <div>Hero: LMB 3-hit combo · <kbd>C</kbd>/RMB guard · <kbd>Q</kbd> blink dash · <kbd>E</kbd> shockwave slam</div>
@@ -218,9 +222,9 @@ class GroundMatch {
     this.deathEl = document.createElement('div');
     this.deathEl.className = 'gm-death hidden';
     this.deathEl.innerHTML = `<div class="panel">
-      <div class="killed">YOU ARE DOWN</div><div class="by"></div>
+      <div class="killed">YOU ARE DOWN</div><div class="by"></div><div class="revive"></div>
       <h2 style="margin-top:6px">CLASS</h2><div class="ships gm-classes"></div>
-      <h2>LOADOUT <small>primary · sidearm</small></h2><div class="gm-load"></div>
+      <h2>LOADOUT <small>primary · sidearm · throwable (G) — gadget (3) comes with the class</small></h2><div class="gm-load"></div>
       <h2>DEPLOY AT <small>cyan = spawn in a vehicle's driver seat</small></h2><div class="row gm-spawns"></div>
       <div class="timer"></div>
       <button class="go" data-a="deploy">DEPLOY</button></div>`;
@@ -276,7 +280,18 @@ class GroundMatch {
       el.onclick = () => { if (side) lo.sidearm = key; else lo.primary = key; this._uiClick(); this._buildLoadoutUI(); };
       return el;
     };
-    box.replaceChildren(...L.primaries.map((k) => card(k, false)), ...L.sidearms.map((k) => card(k, true)));
+    const thr = (key) => {
+      const t = THROWABLES[key];
+      const el = document.createElement('div');
+      el.className = 'w thr' + ((lo.throwable || 'thermal') === key ? ' sel' : '');
+      el.innerHTML = `<b>${esc(t.short)}</b><i>THROWABLE · ×${t.count}</i><br><i>${esc(t.name)}</i>`;
+      el.title = t.desc || '';
+      el.onclick = () => { lo.throwable = key; this._uiClick(); this._buildLoadoutUI(); };
+      return el;
+    };
+    box.replaceChildren(...L.primaries.map((k) => card(k, false)), ...L.sidearms.map((k) => card(k, true)), ...Object.keys(THROWABLES).map(thr));
+    const G = GADGETS[CLASSES[cls] && CLASSES[cls].gadget];
+    if (G) { const el = document.createElement('div'); el.className = 'w'; el.style.gridColumn = '1 / -1'; el.style.cursor = 'default'; el.innerHTML = `<b>[3] ${esc(G.name)}</b><i>${esc(G.desc)} · ${G.cd} s cooldown</i>`; box.appendChild(el); }
   }
 
   _uiClick() { if (this.audio) { this.audio.init(); this.audio.ui(); } }
@@ -333,7 +348,27 @@ class GroundMatch {
     let seat = vehs.localSeat();
     // ---- interact (X): exit vehicle / enter vehicle / take dropped weapon / hold at supply crate
     this.prompt = null;
-    if (canControl) {
+    let consumed = false;
+    if (canControl && !seat) {
+      // v3 priorities: revive a downed ally > zipline > ladder (vehicle / pickup / supply below)
+      const rv = battle.reviveTargetFor(soldier);
+      if (rv && !soldier._zip && !soldier._ladder) {
+        this._reviveHold = inp.interactHeld ? (this._reviveHold || 0) + dt : 0;
+        this.prompt = { key: 'HOLD X', text: `REVIVE ${String(rv.name).toUpperCase()} · ${battle.reviveLeft(rv).toFixed(1)} s`, progress: Math.min(1, this._reviveHold / REVIVE.HOLD) };
+        if (this._reviveHold >= REVIVE.HOLD) { this._reviveHold = 0; battle.requestRevive(soldier, rv); }
+        consumed = true; inp.interact = false;
+      } else {
+        this._reviveHold = 0;
+        if (!soldier._zip && !soldier._ladder && soldier.alive) {
+          const nearZip = this._zipNear(soldier);
+          if (nearZip) { this.prompt = { key: 'X', text: 'GRAB ZIPLINE' }; if (inp.interact) { if (soldier.tryZip() && this.audio && this.audio.zipline) this.audio.zipline(); inp.interact = false; consumed = true; } }
+          else if (soldier.ladderTopNear && soldier.ladderTopNear()) this.prompt = { key: 'X', text: 'CLIMB DOWN' };
+          else if (soldier.ladderNear && soldier.ladderNear(1.4)) this.prompt = { key: 'W', text: 'CLIMB LADDER' };
+        } else if (soldier._zip) this.prompt = { key: 'SPACE', text: 'LET GO' };
+        else if (soldier._ladder) this.prompt = { key: 'W/S', text: 'CLIMB · SPACE JUMP OFF' };
+      }
+    }
+    if (canControl && !consumed) {
       if (seat) {
         if (inp.interact) { vehs.exit(soldier); seat = null; controller.setLook(controller.yaw, controller.pitch); }
       } else {
@@ -363,6 +398,7 @@ class GroundMatch {
 
     if (soldier.alive && !this.dead) {
       if (!seat) {
+        if (this.prompt && this.prompt.key === 'X' && this.prompt.text !== 'CLIMB DOWN' && this.prompt.text !== 'GRAB ZIPLINE') inp.interact = false; // used by the vehicle / pickup
         soldier.update(dt, inp);
         if (inp.slide && !soldier._slide) controller.crouchToggled = !controller.crouchToggled; // no slide happened: plain crouch
       }
@@ -400,6 +436,7 @@ class GroundMatch {
     battle.update(dt, {
       fire: canControl && inp.fire && !fireBlocked && !seat, fireEdge: canControl && inp.fireEdge && !fireBlocked, aim: aiming,
       grenade: canControl && inp.grenade && !seat, aimRayOrigin: this._rayO, aimRayDir: this._rayD,
+      gadget: canControl && inp.gadget && !seat && !isHero,
       guard: canControl && isHero && inp.aim, dash: canControl && inp.dash, slam: canControl && inp.slam,
       moveX: inp.moveX, moveZ: inp.moveZ,
       slot: canControl ? inp.slot : -1, slotToggle: canControl && inp.slotToggle, reload: canControl && inp.reload,
@@ -427,6 +464,8 @@ class GroundMatch {
       this.shake = Math.max(0, this.shake - dt * 2.2);
     }
 
+    // sandstorm: muffle + wind
+    if (this.audio && this.audio.setMuffle) this.audio.setMuffle(battle.events ? battle.events.storm : 0);
     // overheat cue
     const hot = !!soldier.overheated && soldier.alive;
     if (hot && !this._wasHot && this.audio) this.audio.overheat();
@@ -468,6 +507,7 @@ class GroundMatch {
       path: this.net ? (this.net.state === 'reconnecting' ? 'RECONNECTING' : this.net.path ? this.net.path.type : null) : null,
       orbital: this.orb,
       ctl: controller, seat: battle.vehicles.localSeat(), prompt: this.prompt, mode: this.mode,
+      event: battle.events ? battle.events.hud() : null,
     });
   }
 
@@ -507,7 +547,7 @@ class GroundMatch {
     }
     const feed = (snap.feed || []).filter((f) => f[0] > E.feedSeq);
     if (feed.length) { out.feed = feed; E.feedSeq = Math.max(E.feedSeq, ...feed.map((f) => f[0])); }
-    for (const k of ['gn', 'vf', 'cp', 'st']) if (snap[k] !== undefined) out[k] = snap[k];
+    for (const k of ['gn', 'vf', 'cp', 'st', 'co']) if (snap[k] !== undefined) out[k] = snap[k];
     return out;
   }
   /** Guest: rebuild a full snapshot from the delta format (legacy full snapshots pass straight through). */
@@ -772,6 +812,29 @@ class GroundMatch {
         break;
       }
       case 'pointCaptured': break;
+      // ---- v3: gadgets, mines, revives, events, call-outs
+      case 'barrier': if (this.net) this.net.send('g_gadget', { k: 'barrier', id: d.id, p: d.p, y: d.y, team: d.team, owner: d.owner }); if (a && a.barrierUp) a.barrierUp(this._distVol(new THREE.Vector3(...d.p), 12, 0.7)); break;
+      case 'mine': if (this.net) this.net.send('g_mine', { id: d.id, o: d.o, v: d.v, team: d.team, owner: d.owner }); if (a && d.local) a.grenadeThrow(); break;
+      case 'mineBoom': if (this.net && this.authority) this.net.send('g_mineboom', { id: d.id }); break;
+      case 'gadget': {
+        if (!a) break;
+        const v = d.local ? 0.8 : this._distVol(d.pos, 14, 0.5);
+        if (d.k === 'grapple' && a.grappleFire) a.grappleFire(v);
+        else if (d.k === 'ion' && a.ionCharge) a.ionCharge(v);
+        break;
+      }
+      case 'gadgetFail': this.hud.message(d.reason || 'GADGET UNAVAILABLE', '#9a9384'); break;
+      case 'vehIon': if (a && a.ionZap && d.pos) a.ionZap(this._distVol(d.pos, 20, 0.7)); break;
+      case 'reviveReq': if (this.net) this.net.send('g_revive', { victimId: d.victimId, byId: d.byId }); break;
+      case 'reviveRemote': if (this.net) this.net.send('g_revived', { victimId: d.victimId, byId: d.byId, by: this.nameOf(this.battle._findSoldier(d.byId)) }); break;
+      case 'revived': if (d.local) this._onRevived(d.by); break;
+      case 'reviveDone': {
+        if (d.victim && d.victim.team === this.myTeam && d.victim !== this.soldier && d.reviver !== this.soldier) this.hud.message(`${String(d.reviver ? d.reviver.name : 'ALLY').toUpperCase()} REVIVED ${String(d.victim.name).toUpperCase()}`, '#8dffb0');
+        if (d.reviver === this.soldier && a && a.reviveChime) a.reviveChime();
+        break;
+      }
+      case 'callout': if (d.team === this.myTeam && !this.over) this.hud.callout(d.text); break;
+      case 'battleEvent': this._battleEvent(d); break;
       case 'win': {
         if (this.authority && this.net) this.net.send('g_win', { team: d.team });
         this.showEnd(d.team);
@@ -810,6 +873,23 @@ class GroundMatch {
     }
   }
 
+  _battleEvent(d) {
+    const a = this.audio;
+    if (d.phase === 'end') { if (d.kind === 'sandstorm') this.hud.message('THE SANDSTORM PASSES', '#e0b070'); return; }
+    const where = d.where || '';
+    if (d.kind === 'drop') {
+      if (d.phase === 'warn') this.hud.announce('SUPPLY DROP INBOUND', '#ffd257', `POWER WEAPON LANDING · ${where} — FIRST TO IT TAKES IT [X]`);
+      else this.hud.alert('SUPPLY DROP LANDED', '#ffd257', where);
+    } else if (d.kind === 'artillery') {
+      if (d.phase === 'warn') { this.hud.announce('ARTILLERY BARRAGE', '#ff5a3d', `${where} — CLEAR THE RED ZONE`); if (a && a.siren) a.siren(); }
+    } else if (d.kind === 'sandstorm') {
+      if (d.phase === 'warn') this.hud.announce('SANDSTORM', '#e0b070', 'VISIBILITY DROPPING FOR 60 SECONDS');
+    } else if (d.kind === 'overload') {
+      if (d.phase === 'warn') this.hud.announce(`POINT ${d.pt} OVERLOAD`, '#9ff0ff', 'DOUBLE CAPTURE SPEED, SCORE AND TICKET DRAIN FOR 60 SECONDS');
+    }
+    if (d.phase === 'warn' && a && a.announcer) a.announcer('attack');
+  }
+
   _pointAlert(d) {
     const mine = d.team === this.myTeam, a = this.audio;
     let text, col, kind;
@@ -832,7 +912,7 @@ class GroundMatch {
     this._stepPh = ph;
     if ((an.slideSeq || 0) !== (this._slideSeq || 0)) { this._slideSeq = an.slideSeq; if (a.slide) a.slide(); }
     if ((an.mantleSeq || 0) !== (this._mantleSeq || 0)) { this._mantleSeq = an.mantleSeq; if (a.vault) a.vault(); }
-    if ((an.rollSeq || 0) !== (this._rollSeq || 0)) { this._rollSeq = an.rollSeq; if (a.landing) a.landing(1); }
+    if ((an.rollSeq || 0) !== (this._rollSeq || 0)) { this._rollSeq = an.rollSeq; if ((an.dodgeSeq || 0) !== (this._dodgeSeq || 0)) { this._dodgeSeq = an.dodgeSeq; if (a.dodge) a.dodge(); else if (a.slide) a.slide(); } else if (a.landing) a.landing(1); }
     if (s.lastFallDamage) { s.lastFallDamage = 0; this.hud.damageFrom(null); if (a.landing) a.landing(1.4); }
     if (!this._wasGrounded && s.grounded && (s.lastLanding || 0) > 1.5 && a.landing) a.landing(Math.min(1, s.lastLanding / 6));
     this._wasGrounded = s.grounded;
@@ -857,6 +937,27 @@ class GroundMatch {
     this.hud.hitmarker('kill');
     if (this.audio) this.audio.kill(1);
     this.hud.message(`${head ? 'HEADSHOT · ' : ''}${String(victimName || 'ENEMY').toUpperCase()} DOWN`, '#ffb347');
+  }
+
+  _zipNear(s) {
+    for (const Z of this.world.ziplines || []) {
+      const ax = Z.a[0], ay = Z.a[1], az = Z.a[2], dx = Z.b[0] - ax, dy = Z.b[1] - ay, dz = Z.b[2] - az;
+      const L2 = dx * dx + dy * dy + dz * dz, hx = s.position.x, hy = s.position.y + 2, hz = s.position.z;
+      const t = Math.max(0, Math.min(1, ((hx - ax) * dx + (hy - ay) * dy + (hz - az) * dz) / L2));
+      if (t < 0.9 && Math.hypot(ax + dx * t - hx, ay + dy * t - hy, az + dz * t - hz) < 1.8) return Z;
+    }
+    return null;
+  }
+  /** Our soldier was revived where they fell. */
+  _onRevived(by) {
+    if (!this.dead) return;
+    this.dead = false;
+    this.deathEl.classList.add('hidden');
+    this.controller.setEnabled(true); this.controller.requestLock();
+    this.controller.setLook(this.soldier.yaw, 0);
+    this.hud.message(by ? `REVIVED BY ${String(by).toUpperCase()}` : 'REVIVED', '#8dffb0');
+    if (this.audio && this.audio.reviveChime) this.audio.reviveChime();
+    if (this.net) this.net.send('g_respawn', { id: this.myId, cl: this.soldier.classKey, p: arr3(this.soldier.position), y: this.soldier.yaw, rv: 1 });
   }
 
   // ------------------------------------------------------------------ death / respawn
@@ -888,6 +989,9 @@ class GroundMatch {
     const now = performance.now();
     if (!force && now - (this._deathUiT || 0) < 250) return;
     this._deathUiT = now;
+    const rl = this.battle.canRevive(this.soldier) ? this.battle.reviveLeft(this.soldier) : 0;
+    const near = rl > 0 && ((this.battle._teamLists && this.battle._teamLists[this.myTeam]) || []).some((o) => o !== this.soldier && o.alive && o.position.distanceTo(this.soldier.position) < 25);
+    this.deathEl.querySelector('.revive').textContent = rl > 0 ? (near ? `ALLIES NEARBY CAN REVIVE YOU · ${rl.toFixed(1)} s` : `REVIVE WINDOW · ${rl.toFixed(1)} s`) : '';
     const left = Math.max(0, this.battle.respawnDelay(this.myTeam) - (now - this.deathAt) / 1000);
     this.deathEl.querySelector('.timer').textContent = left > 0 ? `REINFORCEMENTS IN ${left.toFixed(1)} s` : 'READY TO DEPLOY';
     const btn = this.deathEl.querySelector('[data-a="deploy"]');
@@ -1017,7 +1121,7 @@ class GroundMatch {
         break;
       case 'g_died': {
         if (this.proxy && this.proxy.alive && !this.authority) b.props.dropWeapon(this.proxy);
-        if (this.proxy) { this.proxy.alive = false; this.proxy.anim.dead = true; }
+        if (this.proxy) { if (this.proxy.alive && !this.authority) b._markDowned(this.proxy); this.proxy.alive = false; this.proxy.anim.dead = true; }
         // host: tickets + feed (+ a 'kill' event that credits the host if it was the killer); guest learns via snapshot
         if (this.authority) { try { b.remoteDied(p.victimId ?? this.rivalId, p.killerId ?? null); } catch (e) { console.warn(e); } }
         if (!this.versus && p.killerId !== this.myId) this.hud.message(`${String(this.proxy ? this.proxy.name : 'ALLY').toUpperCase()} IS DOWN`, '#ff9a3d');
@@ -1027,7 +1131,8 @@ class GroundMatch {
         if (this.proxy) {
           if (p.cl && CLASSES[p.cl] && p.cl !== this.proxy.classKey) { this.proxy.classKey = p.cl; this.proxy.spec = CLASSES[p.cl]; }
           if (p.p) { this.proxy.position.copy(v3(p.p)); this.proxy.clearBuffer(); }
-          this.proxy.alive = true; this.proxy.anim.dead = false; this.proxy.hp = this.proxy.spec.hp;
+          this.proxy.alive = true; this.proxy.anim.dead = false; this.proxy.hp = p.rv ? this.proxy.spec.hp * REVIVE.HP : this.proxy.spec.hp;
+          this.proxy._revivable = false;
         }
         break;
       case 'g_grenade':
@@ -1039,6 +1144,16 @@ class GroundMatch {
       case 'g_fx':
         b.showFx(p);
         break;
+      case 'g_gadget': if (p.k === 'barrier' && Array.isArray(p.p)) b.showRemoteBarrier(p); break;
+      case 'g_mine': if (Array.isArray(p.o) && Array.isArray(p.v)) b.showRemoteMine(p); break;
+      case 'g_mineboom': if (!this.authority) b.gadgets.applyBoom(p.id); break;
+      case 'g_revive': {
+        if (!this.authority) break;
+        const victim = b._findSoldier(p.victimId), rev = b._findSoldier(p.byId) || this.proxy;
+        if (victim && b.canRevive(victim)) b.performRevive(rev, victim);
+        break;
+      }
+      case 'g_revived': if (!this.authority && p.victimId === this.myId) b.applyRevived(p.by || ''); break;
       case 'g_orbital':
         if (this.authority) b.hostOrbital(p);
         break;
@@ -1211,6 +1326,7 @@ class GroundMatch {
     if (document.pointerLockElement) document.exitPointerLock();
     if (this.audio && this.audio.ctx && this.audio.ctx.state === 'suspended') this.audio.ctx.resume();
     try { if (this.audio && this.audio.vehicleEngine) this.audio.vehicleEngine(null); } catch (_) {}
+    try { if (this.audio && this.audio.setMuffle) this.audio.setMuffle(0); } catch (_) {}
     if (window.__ground === this) window.__ground = null;
   }
 }

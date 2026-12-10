@@ -2,7 +2,7 @@
 // Pure overlay: one 2D canvas for the instruments + a few DOM nodes for text-heavy panels.
 import * as THREE from 'three';
 import { HERO, heroTitle } from './soldier.js';
-import { SIGHTS, WEAPONS, weaponIcon, weaponShort } from './weapons.js';
+import { SIGHTS, WEAPONS, weaponIcon, weaponShort, GADGETS, THROWABLES } from './weapons.js';
 import { VWEAPONS } from './vehicles.js';
 
 const TEAM_HEX = { blue: '#44ccff', red: '#ff5533' };
@@ -73,6 +73,12 @@ export class GroundHUD {
       .ghud-prompt { position:absolute; left:50%; top:calc(50% + 58px); transform:translateX(-50%); font-size:12px; letter-spacing:.2em; color:#fff3dc; text-shadow:0 0 6px #000; white-space:nowrap; }
       .ghud-prompt kbd { border:1px solid #ffb347; color:#ffb347; padding:1px 6px; margin-right:6px; border-radius:3px; background:rgba(8,10,14,.7); }
       .ghud-feed svg { vertical-align:middle; margin:0 4px; }
+      .ghud-feed div.rv { border-right-color:#8dffb0; }
+      .ghud-call { position:absolute; left:18px; top:36%; font-size:12px; letter-spacing:.14em; text-shadow:0 0 6px #000; }
+      .ghud-call div { background:rgba(8,10,14,.55); border-left:2px solid #5fe8ff; padding:4px 10px; margin-bottom:4px; color:#cfeefa; animation: ghudfade 4.5s ease-out forwards; }
+      .ghud-call div::before { content:'◆ SQUAD  '; color:#5fe8ff; font-size:9px; }
+      .ghud-ev { position:absolute; left:50%; top:74px; transform:translateX(-50%); font-size:12px; letter-spacing:.22em; font-weight:700; padding:4px 14px; background:rgba(8,10,14,.6); border:1px solid currentColor; white-space:nowrap; display:none; }
+      .ghud-ev b { margin-left:10px; color:#fff3dc; }
     `;
     document.head.appendChild(style);
 
@@ -81,12 +87,14 @@ export class GroundHUD {
     this.capEl = this._div('ghud-cap');
     this.centerEl = this._div('ghud-center');
     this.hintEl = this._div('ghud-hint');
-    this.hintEl.innerHTML = `<kbd>WASD</kbd> move &nbsp; <kbd>Shift</kbd> sprint &nbsp; <kbd>Z</kbd>/<kbd>Ctrl</kbd> crouch (sprinting: slide) &nbsp; <kbd>Space</kbd> jump · vault · climb · jet &nbsp; <kbd>LMB</kbd>/<kbd>F</kbd> fire &nbsp; <kbd>C</kbd>/<kbd>RMB</kbd> aim (<kbd>Shift</kbd> steady scope)<br>` +
-      `<kbd>1</kbd>/<kbd>2</kbd>/wheel weapons &nbsp; <kbd>R</kbd> reload &nbsp; <kbd>X</kbd> vehicles · pickups · supply &nbsp; <kbd>V</kbd>/<kbd>Alt</kbd> shoulder &nbsp; <kbd>G</kbd> grenade &nbsp; <kbd>H</kbd> hero &nbsp; <kbd>4</kbd>/<kbd>5</kbd> streaks &nbsp; <kbd>Tab</kbd> scores &nbsp; <kbd>Esc</kbd> menu`;
+    this.hintEl.innerHTML = `<kbd>WASD</kbd> move &nbsp; <kbd>Shift</kbd> sprint &nbsp; <kbd>Z</kbd>/<kbd>Ctrl</kbd> crouch (sprinting: slide) &nbsp; <kbd>Space</kbd> jump · vault · climb · jet &nbsp; <kbd>Alt</kbd>/double-tap dodge roll &nbsp; <kbd>LMB</kbd>/<kbd>F</kbd> fire &nbsp; <kbd>C</kbd>/<kbd>RMB</kbd> aim<br>` +
+      `<kbd>1</kbd>/<kbd>2</kbd> weapons &nbsp; <kbd>3</kbd> gadget &nbsp; <kbd>G</kbd> grenade/mine &nbsp; <kbd>R</kbd> reload &nbsp; <kbd>X</kbd> vehicles · zipline · pickups · supply · hold: revive &nbsp; <kbd>V</kbd> shoulder &nbsp; <kbd>H</kbd> hero &nbsp; <kbd>4</kbd>/<kbd>5</kbd> streaks &nbsp; <kbd>Tab</kbd> scores &nbsp; <kbd>Esc</kbd> menu`;
     this.annEl = this._div('ghud-ann');
     this.alertEl = this._div('ghud-alert');
     this.popEl = this._div('ghud-pop');
     this.promptEl = this._div('ghud-prompt');
+    this.callEl = this._div('ghud-call');
+    this.evEl = this._div('ghud-ev');
     this._kick = 0;
     this.sbEl = this._div('ghud-sb');
     container.appendChild(root);
@@ -147,6 +155,14 @@ export class GroundHUD {
     while (this.msgEl.children.length > 3) this.msgEl.firstChild.remove();
     setTimeout(() => d.remove(), 3300);
   }
+  /** Squad call-out toast (ally bots: "ENEMY ON THE ROOF AT C"). */
+  callout(text) {
+    const d = document.createElement('div');
+    d.textContent = text;
+    this.callEl.appendChild(d);
+    while (this.callEl.children.length > 3) this.callEl.firstChild.remove();
+    setTimeout(() => d.remove(), 4600);
+  }
   setCenter(text) { if (this.centerEl.textContent !== text) this.centerEl.textContent = text || ''; }
   /** Big centered announcement (hero entering the field, etc). */
   announce(text, color, sub) {
@@ -182,8 +198,24 @@ export class GroundHUD {
       ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
     }
 
+    // suppression: dark, desaturated edges
+    const sup = alive ? clamp(soldier.supp || 0, 0, 1) : 0;
+    if (sup > 0.03) {
+      const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * (0.42 - 0.15 * sup), W / 2, H / 2, Math.max(W, H) * 0.68);
+      g.addColorStop(0, 'rgba(20,18,16,0)'); g.addColorStop(1, `rgba(20,18,16,${(0.75 * sup).toFixed(3)})`);
+      ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+      if (sup > 0.45) { ctx.save(); ctx.font = 'bold 10px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center'; ctx.fillStyle = `rgba(255,154,61,${(sup - 0.3).toFixed(2)})`; ctx.fillText('SUPPRESSED', W / 2, H / 2 - 46); ctx.restore(); }
+    }
+    // battlefield event banner (top centre, under the tickets)
+    const ev = st.event;
+    const evKey = ev ? ev.text + ev.t + ev.color : '';
+    if (evKey !== this._evKey) {
+      this._evKey = evKey;
+      if (ev) { this.evEl.innerHTML = `${esc(ev.text)}<b>${esc(ev.t)}</b>`; this.evEl.style.color = ev.color; this.evEl.style.display = 'block'; } else this.evEl.style.display = 'none';
+    }
     this._kick = Math.max(0, this._kick - dt * 6);
     const all = this._soldiers(st);
+    this._downed(ctx, st, all, W, H);
     const seat = st.seat || null;
     const ctl = st.ctl || null;
     const scopeT = !seat && ctl && ctl.scoped && alive ? ctl.adsT : 0;
@@ -218,6 +250,28 @@ export class GroundHUD {
       this._sbT -= dt;
       if (this._sbT <= 0) { this._sbT = 0.25; this._scoreboard(st, all); }
     } else { this.sbEl.style.display = 'none'; this._sbT = 0; }
+  }
+
+  /** Downed allies you can still revive: pulsing + markers with a countdown. */
+  _downed(ctx, st, all, W, H) {
+    const b = st.battle, cam = st.camera;
+    if (!b.canRevive) return;
+    cam.getWorldDirection(_f);
+    ctx.save(); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (const e of all) {
+      const so = e.s;
+      if (e.me || so.team !== st.myTeam || !b.canRevive(so)) continue;
+      _r.copy(so.position); _r.y += 0.9;
+      const d = _r.distanceTo(cam.position);
+      if (d > 40 || _v.copy(_r).sub(cam.position).dot(_f) <= 0) continue;
+      const p = this._project(_r, cam, W, H);
+      const k = 0.6 + 0.4 * Math.sin(this.elapsed * 8);
+      ctx.fillStyle = `rgba(141,255,176,${k.toFixed(2)})`;
+      ctx.fillRect(p.x - 2.5, p.y - 9, 5, 18); ctx.fillRect(p.x - 9, p.y - 2.5, 18, 5);
+      ctx.font = '9px ui-monospace, Menlo, monospace'; ctx.fillStyle = '#8dffb0';
+      ctx.fillText(`${String(so.name).toUpperCase()} · ${b.reviveLeft(so).toFixed(1)}s`, p.x, p.y + 18);
+    }
+    ctx.restore();
   }
 
   _soldiers(st) {
@@ -674,6 +728,13 @@ export class GroundHUD {
     ctx.fillStyle = fuel >= cost ? '#ffcf7a' : '#8a6a3a'; ctx.fillRect(x, y + 17, bw * fuel, 5);
     for (let c = cost; c < 0.999; c += cost) { ctx.fillStyle = 'rgba(8,10,14,.9)'; ctx.fillRect(x + bw * c, y + 17, 1.5, 5); }
     ctx.font = '8px ui-monospace, Menlo, monospace'; ctx.fillStyle = '#9a9384'; ctx.fillText('JET', x + bw + 10, y + 21);
+    // dodge roll cooldown
+    if (!spec.hero) {
+      const rf = 1 - clamp((s.rollCd || 0) / 1.6, 0, 1);
+      ctx.fillStyle = 'rgba(255,255,255,.08)'; ctx.fillRect(x, y + 25, 60, 3);
+      ctx.fillStyle = rf >= 1 ? '#9ff0ff' : '#4a6a74'; ctx.fillRect(x, y + 25, 60 * rf, 3);
+      ctx.fillStyle = rf >= 1 ? '#9ff0ff' : '#6d675c'; ctx.fillText(rf >= 1 ? 'ROLL [ALT]' : 'ROLL', x + 66, y + 27);
+    }
     // weapon panel (bottom-right): name, sight, slot pips, cells or heat, reload, grenades
     const rx = W - 18 - 260, ry = H - 58;
     ctx.fillStyle = 'rgba(8,10,14,.55)'; ctx.fillRect(rx - 6, ry - 40, 272, 70);
@@ -726,16 +787,19 @@ export class GroundHUD {
       ctx.fillText(s.overheated ? 'VENTING' : 'HEAT', rx + 170, ry - 3);
       ctx.textAlign = 'left';
     }
-    // grenades
-    const n = s.grenades || 0;
+    // throwables (grenade discs / tripmine pucks)
+    const n = s.grenades || 0, mine = s.throwable === 'mine';
     for (let i = 0; i < 2; i++) {
       const gx = rx + 206 + i * 22, gy = ry + 8;
-      ctx.beginPath(); ctx.arc(gx, gy, 7, 0, Math.PI * 2);
-      ctx.fillStyle = i < n ? AMBER : 'rgba(255,255,255,.1)'; ctx.fill();
-      ctx.fillStyle = 'rgba(8,10,14,.8)'; ctx.fillRect(gx - 2, gy - 10, 4, 4);
+      ctx.fillStyle = i < n ? (mine ? '#ff9a3d' : AMBER) : 'rgba(255,255,255,.1)';
+      if (mine) { ctx.fillRect(gx - 7, gy - 3, 14, 6); ctx.fillStyle = 'rgba(8,10,14,.8)'; ctx.fillRect(gx - 1, gy - 1, 2, 2); }
+      else { ctx.beginPath(); ctx.arc(gx, gy, 7, 0, Math.PI * 2); ctx.fill(); ctx.fillStyle = 'rgba(8,10,14,.8)'; ctx.fillRect(gx - 2, gy - 10, 4, 4); }
     }
     ctx.font = '9px ui-monospace, Menlo, monospace'; ctx.fillStyle = '#9a9384';
-    ctx.fillText('[G]', rx + 208, ry + 24);
+    ctx.fillText(mine ? '[G] MINE' : '[G]', rx + 206, ry + 24);
+    // class gadget slot [3] with radial cooldown
+    const G = s.gadget;
+    if (G) this._ability(ctx, rx - 34, ry - 4, '3', G.short, (s.gadgetCd || 0) / G.cd, !!(s._grapple || (s.gadgetKey === 'barrier' && st.battle.gadgets && st.battle.gadgets.barriers.some((x) => x.owner === s.id && x.t > 0))));
     // scope breath meter
     const ctl = st.ctl;
     if (ctl && ctl.scoped && ctl.adsT > 0.5) {
@@ -1057,6 +1121,13 @@ export class GroundHUD {
       const kn = nameOf(e.killer), vn = nameOf(e.victim);
       const myName = st.soldier && st.soldier.name;
       if (myName && (kn === myName || vn === myName)) d.className = 'me';
+      if (e.revive || e.weapon === 'REVIVE') {
+        const k2 = document.createElement('span'); k2.textContent = String(kn).toUpperCase(); k2.style.color = TEAM_HEX[e.killerTeam] || '#ccc';
+        const w2 = document.createElement('span'); w2.className = 'w'; w2.innerHTML = '<b style="color:#8dffb0">✚ REVIVED</b>';
+        const v2 = document.createElement('span'); v2.textContent = String(vn).toUpperCase(); v2.style.color = TEAM_HEX[e.victimTeam] || '#ccc';
+        d.classList.add('rv'); d.append(k2, w2, v2);
+        return d;
+      }
       const k = document.createElement('span'); k.textContent = String(kn).toUpperCase(); k.style.color = TEAM_HEX[e.killerTeam] || '#ccc';
       const w = document.createElement('span'); w.className = 'w';
       w.innerHTML = feedIcon(weaponIcon(e.weapon)) + esc(String(weaponShort(e.weapon) || '—').toUpperCase()) + (e.head ? ' · <b style="color:#ffd257">HEAD</b>' : '');
@@ -1147,6 +1218,12 @@ const ICONS = {
   vehicle: '<path d="M2 9 L10 4 L30 5 L32 9 Z"/><circle cx="30" cy="7" r="1.5"/>',
   blast: '<path d="M17 0 L20 4 L26 2 L23 6 L30 7 L23 8 L26 12 L19 9 L17 12 L15 9 L8 12 L11 8 L4 7 L11 6 L8 2 L14 4 Z"/>',
   fall: '<rect x="15" y="0" width="3" height="8"/><path d="M11 7 L16.5 12 L22 7 Z"/>',
+  plasma: '<rect x="2" y="4" width="16" height="5"/><circle cx="23" cy="6.5" r="3.5"/><circle cx="30" cy="6.5" r="2.2"/><rect x="8" y="9" width="3" height="3"/>',
+  lmg: '<rect x="2" y="4" width="18" height="5"/><rect x="20" y="5.5" width="12" height="1.8"/><rect x="8" y="9" width="7" height="3"/>',
+  rail: '<rect x="2" y="5" width="18" height="3"/><rect x="18" y="4" width="15" height="1.2"/><rect x="18" y="7.8" width="15" height="1.2"/><rect x="9" y="8" width="3" height="3"/>',
+  ion: '<rect x="2" y="4" width="14" height="5"/><path d="M18 2 L24 6.5 L18 11 Z"/><circle cx="29" cy="6.5" r="3"/>',
+  arc: '<rect x="2" y="5" width="16" height="3"/><path d="M18 6.5 L22 2 L24 9 L28 3 L30 11 L32 6.5"/>',
+  mine: '<rect x="10" y="7" width="14" height="4"/><rect x="16" y="2" width="2" height="5"/>',
 };
 function feedIcon(k) { return `<svg width="34" height="12" viewBox="0 0 34 12" fill="currentColor" style="color:#e9e2d4">${ICONS[k] || ICONS.rifle}</svg>`; }
 

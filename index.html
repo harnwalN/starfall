@@ -159,7 +159,14 @@
       <div class="ships" id="gclasses"></div>
       <h2>LOADOUT <small>primary (top) · sidearm (bottom)</small></h2>
       <div id="gload"></div>
-      <div class="sub" style="margin-top:10px">CONQUEST: twelve soldiers per side fight over five control points (A–E) — drain the enemy's 150 reinforcements. SIEGE: the Accord attacks A → B → C, then D + E together, against the clock and a limited ticket pool. Skimmer bikes, Bastion hover tanks and Warden Post turrets are yours to use — or spawn straight into one from the deploy screen. Climb the ridges, mesas and relay towers for sniper overlooks.</div>
+      <div class="sub" style="margin-top:10px">CONQUEST: twelve soldiers per side fight over five control points (A–E) — drain the enemy's 150 reinforcements. SIEGE: the Accord attacks A → B → C, then D + E together, against the clock and a limited ticket pool. Skimmer bikes, Bastion hover tanks and Warden Post turrets are yours to use — or spawn straight into one from the deploy screen. Climb the ridges, mesas and relay towers for sniper overlooks, and fight room to room through the Outpost — a walled settlement between B and C with stairwells, rooftop walks, sky-bridges, ladders, ziplines and breakable boards.</div>
+    </div>
+    <div id="duelBox" class="hidden">
+      <h2>ARENA <small>online: the host picks in the lobby</small></h2>
+      <div class="row" id="darena"></div>
+      <h2>ROUNDS</h2>
+      <div class="row" id="drounds"></div>
+      <div class="sub" style="margin-top:10px">SKYFALL DUEL: a fast 1v1 jetpack duel on a hardlight arena floating above the cloud sea. Every round starts with just the Arc Pistol — grab the Pulse SMG, Plasma Scatter, Ricochet Disc, Swarm Launcher and Rail Lance from their pads, fight over armor, health and the OVERCHARGE / AEGIS / HASTE power-up. A round ends on the first elimination (falling into the clouds counts) — or after 90 s, most damage dealt wins. Solo: pick the bot's skill under DIFFICULTY.</div>
     </div>
     <div id="sfShipBox">
     <h2>SELECT STARFIGHTER</h2>
@@ -214,15 +221,28 @@
       <div><b>Gunner:</b> mouse aims turret, click/hold fires</div>
       <div><kbd>P</kbd>/<kbd>Esc</kbd> pause &nbsp; <kbd>R</kbd> restart (solo) &nbsp; <kbd>M</kbd> mute</div>
     </div>
+    <div class="keys hidden" id="duelKeys">
+      <div>Click the arena to capture the mouse; mouse aims</div>
+      <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Shift</kbd> sprint · in the air: <b>air-dash</b> &nbsp; double-tap a direction: dash (2 charges)</div>
+      <div><kbd>Space</kbd> jump · <b>hold: jetpack</b> (fuel refills on the ground) · near a wall in the air: wall-kick</div>
+      <div><kbd>Ctrl</kbd>/<kbd>C</kbd> slide (while running fast) &nbsp; <kbd>E</kbd> grapple hook (E again or <kbd>Space</kbd> to let go)</div>
+      <div>Left click / <kbd>F</kbd> fire — Rail Lance: hold to charge, release to fire &nbsp; right mouse: zoom</div>
+      <div><kbd>1</kbd>–<kbd>6</kbd> / wheel weapons &nbsp; <kbd>Q</kbd> last weapon &nbsp; <kbd>V</kbd> first / third person</div>
+      <div>Jump pads launch you between platforms · the energy barrier bounces you back · no fall damage — but the cloud sea is fatal</div>
+      <div><kbd>Esc</kbd>/<kbd>P</kbd> menu &nbsp; <kbd>M</kbd> mute &nbsp; <kbd>F3</kbd> net graph (online)</div>
+    </div>
     <div class="keys hidden" id="groundKeys">
       <div>Click the battlefield to capture the mouse; mouse looks around</div>
       <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Shift</kbd> sprint &nbsp; <kbd>Z</kbd>/<kbd>Ctrl</kbd> crouch (toggle) — while sprinting: slide</div>
-      <div><kbd>Space</kbd> jump · at low cover: vault · hold at a ledge (≤2.2 m): climb · in the air: jump-jet burst</div>
+      <div><kbd>Space</kbd> jump · at low cover: vault · at a ledge (≤2.2 m): climb (falling forward into one grabs it) · in the air: jump-jet burst</div>
+      <div><kbd>Alt</kbd> or double-tap a direction: dodge roll (short cooldown) · walk into a ladder to climb (<kbd>X</kbd> at the top to climb down) · <kbd>X</kbd> grab a zipline — you can fire while riding, <kbd>Space</kbd> lets go</div>
       <div>Left click or <kbd>F</kbd> fire &nbsp; <kbd>C</kbd>/right mouse (hold): aim — scopes: hold <kbd>Shift</kbd> to steady your breath</div>
-      <div><kbd>1</kbd>/<kbd>2</kbd> or mouse wheel: primary / sidearm &nbsp; <kbd>R</kbd> reload cells &nbsp; <kbd>G</kbd> thermal grenade &nbsp; <kbd>V</kbd>/<kbd>Alt</kbd> swap shoulder</div>
-      <div><kbd>X</kbd> enter / exit vehicles · take a dropped weapon · hold at a supply crate to resupply</div>
+      <div><kbd>1</kbd>/<kbd>2</kbd> or mouse wheel: primary / sidearm &nbsp; <kbd>R</kbd> reload cells &nbsp; <kbd>G</kbd> grenade or Arc tripmine (pick on the deploy screen) &nbsp; <kbd>V</kbd> swap shoulder</div>
+      <div><kbd>3</kbd> class gadget — Trooper: Bulwark barrier · Heavy: Ion lance (shorts out vehicles) · Scout: tether grapple</div>
+      <div><kbd>X</kbd> enter / exit vehicles · take a dropped weapon · hold at a supply crate to resupply · hold on a downed ally (within 5 s) to revive</div>
       <div><b>Vehicles:</b> <kbd>WASD</kbd> drive · mouse aims · LMB fire · RMB/<kbd>C</kbd> zoom · <kbd>Shift</kbd> Skimmer boost</div>
       <div>Points: drain the owner's ring to neutral, then capture — more allies = faster (up to 3x); any enemy freezes it</div>
+      <div><b>Battlefield events</b> every few minutes: supply drop (power weapon), artillery barrage zone, sandstorm, point overload (double value)</div>
       <div><b>Heroes:</b> earn 700 battle points then press <kbd>H</kbd> — LMB combo · <kbd>C</kbd>/RMB guard · <kbd>Q</kbd> dash · <kbd>E</kbd> slam</div>
       <div><b>Streaks:</b> 3 kills <kbd>4</kbd> recon pulse &nbsp; 5 kills hold <kbd>5</kbd> orbital strike (release/click to call)</div>
       <div><kbd>Tab</kbd> (hold) roster &nbsp; <kbd>M</kbd> mute &nbsp; <kbd>Esc</kbd>/<kbd>P</kbd> menu (online matches keep running)</div>

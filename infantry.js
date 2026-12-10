@@ -8,6 +8,11 @@ import { heroMethods } from './heroes.js';
 import { WEAPONS, falloffMul, chargeDamage, botLoadout } from './weapons.js';
 import { VehicleManager } from './vehicles.js';
 import { Props } from './props.js';
+import { Gadgets, gadgetMethods } from './gadgets.js';
+import { BattleEvents } from './groundevents.js';
+import { tacticMethods } from './bottactics.js';
+
+const BURN_BY_NAME = new Map(Object.values(WEAPONS).filter((w) => w.burn).map((w) => [w.name, w]));
 
 // ---------------------------------------------------------------------------------------------------------------
 // Constants
@@ -35,7 +40,8 @@ const NAV_CELL = 2;
 const ENGAGE_CAP = 3;
 const INTERP_MS = 140;
 const PREF_RANGE = { TROOPER: 28, HEAVY: 20, SCOUT: 55 };
-const WEAPON_RANGE = { carbine: 28, burst: 38, scatter: 9, rotary: 20, charge: 40, rocket: 34, dmr: 60, sniper: 95, smg: 13, pistol: 18, autopistol: 12 };
+const WEAPON_RANGE = { carbine: 28, burst: 38, scatter: 9, rotary: 20, charge: 40, rocket: 34, dmr: 60, sniper: 95, smg: 13, pistol: 18, autopistol: 12,
+  plasma: 11, pulse: 26, rail: 45, arclance: 35 };
 
 const DIFF = {
   easy: {
@@ -252,6 +258,10 @@ export class Battle {
     this.props = new Props(world, this);
     this.vehicles = new VehicleManager(world, this);
     this.capStats = new Map(); // id -> captures
+    this._navInit();
+    this.gadgets = new Gadgets(this);
+    this.events = new BattleEvents(this);
+    this._dropT = 0;
   }
 
   // =============================================================================================================
@@ -332,6 +342,7 @@ export class Battle {
     this._localHead = !!head;
     const r = s.damage(dmg, fp);
     if (kb && !r.killed && s.applyImpulse) s.applyImpulse(+(kb.x ?? kb[0]) || 0, +(kb.y ?? kb[1]) || 0, +(kb.z ?? kb[2]) || 0);
+    if (!r.killed) this._hitEffects(s, this._localWeapon, att);
     s._lastDmgT = this.time;
     this._emit('playerHit', { dmg, fromPos: fp ? fp.clone() : null, head: !!head });
   }
@@ -370,7 +381,8 @@ export class Battle {
   remoteDied(victimId, killerId) {
     const r = this.remotes.find((x) => x.soldier.id === victimId);
     const victim = r ? r.soldier : null;
-    if (!this.authority) return; // guest: feed/tickets arrive via snapshot
+    if (victim && !this.authority) { this._markDowned(victim); return; } // guest: feed/tickets arrive via snapshot
+    if (!this.authority) return;
     if (!victim) return;
     if (victim._deathCounted) return;
     victim._deathCounted = true;
@@ -426,6 +438,9 @@ export class Battle {
     this._updateBolts(dt);
     this._updateNades(dt);
     this.props.update(dt);
+    this.gadgets.update(dt);
+    this.events.update(dt);
+    if (this.authority) { this._dropT -= dt; if (this._dropT <= 0) { this._dropT = 1.5; this._dropRace(); } }
     this._updateOrbitals(dt);
     if (this.authority) this._updateHeroSpawns(dt);
     this._heroQueueCheck();
@@ -512,6 +527,11 @@ export class Battle {
     const ctl = this.authority ? this._all : (this.local ? [this.local] : []);
     for (const s of ctl) {
       if (s.isRemote) continue;
+      if (s.supp > 0) s.supp = Math.max(0, s.supp - (this.time - (s._suppT ?? -9) < 0.6 ? 0.1 : 0.45) * dt);
+      if (s._burnT > 0 && s.alive) {
+        s._burnT -= dt; s._burnAcc = (s._burnAcc || 0) + s._burnDps * dt;
+        if (s._burnAcc >= 4 || s._burnT <= 0) { const d = s._burnAcc; s._burnAcc = 0; this._damageSoldier(s, d, false, s._burnBy || null, 'Plasma Burn', null, null, false, true); }
+      }
       const last = this._lastHp.get(s);
       if (last !== undefined && s.hp < last - 1e-6) s._lastDmgT = this.time;
       if (s.alive && !s.spec.noRegen && s.hp < s.spec.hp && this.time - (s._lastDmgT ?? -99) > REGEN_DELAY) {
@@ -582,6 +602,8 @@ export class Battle {
       avoidT: 0, avoidDir: new THREE.Vector3(), evadeT: 0, evadeDir: new THREE.Vector3(),
       respawnT: 0, desired: new THREE.Vector3(), sprint: false,
       stillT: 0, maxStuck: 0,
+      route: null, holdNode: null, navCtl: null, routeFails: 0, healPt: null, reviving: null, bound: null, boundUntil: 0, boundWait: 0,
+      dropGoal: null, mineCd: this.time + rand(8, 20), atPerchT: 0,
     };
   }
 
@@ -611,7 +633,8 @@ export class Battle {
     const pts = this.siege ? this.points.filter((p) => p.active) : this.points;
     if (!pts.length) return;
     const dBase = (p) => p.position.distanceTo(base);
-    const notOwned = pts.filter((p) => p.owner !== team).sort((a, b) => dBase(a) - dBase(b) + (a.owner === enemy ? 25 : 0) - (b.owner === enemy ? 25 : 0));
+    const ov = (p) => (this.events && this.events.isOverload(p.id) ? 60 : 0);
+    const notOwned = pts.filter((p) => p.owner !== team).sort((a, b) => dBase(a) - dBase(b) + (a.owner === enemy ? 25 : 0) - (b.owner === enemy ? 25 : 0) - ov(a) + ov(b));
     const owned = pts.filter((p) => p.owner === team);
     const threatened = owned.filter((p) => (team === 'blue' ? p.redCount : p.blueCount) > 0 || Math.abs(p.progress) < 0.99)
       .sort((a, b) => dBase(b) - dBase(a));
@@ -690,6 +713,7 @@ export class Battle {
     this._setTarget(bot, null);
     b.mode = 'move'; b.hold = null; b.coverSpot = null; b.stuckAcc = 0; b.lastPos.copy(s.position);
     b.burstOn = false; b.alertBy = null; b.nadeCd = this.time + rand(6, 12); b.stillT = 0;
+    b.route = null; b.holdNode = null; b.reviving = null; b.dropGoal = null; b.bound = null; b.healPt = null; b.routeFails = 0;
   }
 
   _spawnSpotFor(team, squad) {
@@ -740,6 +764,10 @@ export class Battle {
       if (c <= 0) this._engaged.delete(b.target); else this._engaged.set(b.target, c);
     }
     b.target = t;
+    if (t && this.authority && this.time > 3 && bot.soldier && bot.soldier.alive && !(this._engaged.get(t) > 0)) {
+      const c = this._describeContact(bot.soldier, t);
+      this._callout(bot.soldier.team, c.text, c.key);
+    }
     if (t) {
       this._engaged.set(t, (this._engaged.get(t) || 0) + 1);
       b.reactUntil = this.time + this.diff.reaction * rand(0.7, 1.3);
@@ -761,7 +789,8 @@ export class Battle {
     if (b.wantMove && moved < 0.25) b.stuckAcc += dtThink; else b.stuckAcc = Math.max(0, b.stuckAcc - dtThink * 2);
     b.maxStuck = Math.max(b.maxStuck, b.stuckAcc);
     b.lastPos.copy(s.position);
-    if (b.stuckAcc > 0.9 && b.sideT <= this.time) {
+    const onGraph = !!(b.route && b.route.stage === 'graph') || s._ladder || s._zip || this._elevated(s);
+    if (b.stuckAcc > 0.9 && b.sideT <= this.time && !onGraph) {
       b.jumpReq = true;
       const a = Math.random() * Math.PI * 2;
       b.sideDir.set(Math.cos(a), 0, Math.sin(a));
@@ -772,7 +801,7 @@ export class Battle {
       }
       b.sideT = this.time + 0.8;
     }
-    if (b.stuckAcc > 3) { b.hold = null; b.coverSpot = null; if (b.mode === 'cover' || b.mode === 'chase') b.mode = 'move'; b.stuckAcc = 1; }
+    if (b.stuckAcc > 3 && !onGraph) { b.hold = null; b.coverSpot = null; b.bound = null; if (b.mode === 'cover' || b.mode === 'chase') b.mode = 'move'; b.stuckAcc = 1; }
 
     // grenade evasion
     for (const g of this.nades) {
@@ -789,7 +818,8 @@ export class Battle {
 
     // ---- perception ----
     if (this.winner) { this._setTarget(bot, null); return; }
-    const detect = D.detect;
+    const storm = this.events ? this.events.storm : 0;
+    const detect = D.detect * (1 - 0.55 * storm);
     if (b.target) {
       const t = b.target;
       const d = t.position.distanceTo(s.position);
@@ -832,7 +862,7 @@ export class Battle {
     if (b.mode === 'cover' && (this.time > b.coverUntil || hpFrac > 0.85)) { b.mode = 'move'; b.coverSpot = null; }
 
     // ---- grenades ----
-    if (b.target && s.grenades > 0 && this.time > b.nadeCd && b.mode !== 'cover') {
+    if (b.target && s.grenades > 0 && this.time > b.nadeCd && b.mode !== 'cover' && s.throwable !== 'mine') {
       const t = b.target;
       const d = t.position.distanceTo(s.position);
       if (d > 9 && d < 32) {
@@ -854,6 +884,8 @@ export class Battle {
       else b.mode = 'move';
     }
 
+    // ---- v3 tactics: suppression, revives, heal, gadgets, bounding, routes ----
+    this._tacticsThink(bot);
     // ---- objective / hold spot ----
     if (b.mode === 'move') this._planObjective(bot);
 
@@ -888,7 +920,7 @@ export class Battle {
       if (!t.alive) continue;
       const dx = t.position.x - s.position.x, dz = t.position.z - s.position.z;
       const d = Math.hypot(dx, dz);
-      if (d > D.detect) continue;
+      if (d > D.detect * (1 - 0.55 * (this.events ? this.events.storm : 0))) continue;
       const alerted = b.alertBy === t && this.time - b.alertT < 3;
       const heard = t.anim && t.anim.firing && d < 45;
       const inFov = d < 14 || (dx * fx + dz * fz) / (d || 1) > D.fov;
@@ -909,15 +941,41 @@ export class Battle {
 
   _planObjective(bot) {
     const s = bot.soldier, b = bot.brain, sq = b.squad;
+    if (b.healPt) {
+      if (!b.hold || b.holdPointId !== 'heal' + b.healPt.id) { b.holdPointId = 'heal' + b.healPt.id; b.hold = this._freeSpotNear(b.healPt.position, 1, 6) || b.healPt.position.clone(); b.holdUntil = this.time + 30; b.route = null; b.holdNode = null; }
+      return;
+    }
     const obj = sq && sq.objective ? this._pointById.get(sq.objective) : null;
     if (!obj) { b.hold = null; return; }
     if (b.holdPointId !== obj.id || !b.hold || this.time > b.holdUntil) {
+      const oldNode = b.holdNode;
       b.holdPointId = obj.id;
-      b.hold = this._holdSpot(obj, s.team, sq) || obj.position.clone();
-      b.holdUntil = this.time + rand(7, 15);
-      // look outward from the point toward the enemy side
+      b.holdNode = null;
+      if (b.route && b.route.purpose !== 'exit') b.route = null;
+      if (oldNode != null && this._perchClaim.get(oldNode) === bot) this._perchClaim.delete(oldNode);
       const e = this._base[ENEMY[s.team]];
-      b.lookYaw = yawTo(e.x - obj.position.x, e.z - obj.position.z) + rand(-0.9, 0.9);
+      // perches: windows / doorways / roofs overlooking the objective; flank squads sometimes go through buildings
+      const perch = this._pickPerch(bot, obj, sq);
+      const via = !perch && sq && sq.flank && sq.role === 'attack' ? this._pickVia(bot, obj) : null;
+      if (perch) {
+        b.hold = new THREE.Vector3(perch.x, perch.y, perch.z); b.holdNode = perch.id;
+        b.route = this._newRoute(perch.id, 'perch');
+        this._perchClaim.set(perch.id, bot);
+        b.holdUntil = this.time + rand(22, 40);
+        b.lookYaw = perch.perch.yaw;
+        if (!b.route) { b.holdNode = null; b.hold = null; }
+      } else if (via) {
+        b.route = this._newRoute(via.id, 'via');
+        b.hold = this._holdSpot(obj, s.team, sq) || obj.position.clone();
+        b.holdUntil = this.time + rand(25, 40);
+        b.lookYaw = yawTo(e.x - obj.position.x, e.z - obj.position.z) + rand(-0.9, 0.9);
+      }
+      if (!b.hold) {
+        b.hold = this._holdSpot(obj, s.team, sq) || obj.position.clone();
+        b.holdUntil = this.time + rand(7, 15);
+        // look outward from the point toward the enemy side
+        b.lookYaw = yawTo(e.x - obj.position.x, e.z - obj.position.z) + rand(-0.9, 0.9);
+      }
     }
   }
 
@@ -996,17 +1054,28 @@ export class Battle {
   _driveBot(bot, dt) {
     const s = bot.soldier, b = bot.brain, D = this.diff;
     if (s.vehicle) { this.vehicles.driveBot(bot, dt); return; }
-    if (b.vehGoal && this.vehicles.seekTick(bot, dt)) return;
+    if (b.vehGoal && !b.reviving && !b.dropGoal && !(b.route && b.route.stage === 'graph') && !this._elevated(s) && this.vehicles.seekTick(bot, dt)) return;
     if (s.spec.hero && this._driveHeroBot(bot, dt)) return;
     const inp = _input;
-    inp.jump = false; inp.sprint = false; inp.crouch = false; inp.aim = false;
+    inp.jump = false; inp.sprint = false; inp.crouch = false; inp.aim = false; inp.interact = false;
     let desiredYaw = s.yaw, desiredPitch = 0;
     const want = b.desired.set(0, 0, 0);
     let sprint = false, crouch = false, aim = false, trigger = false;
     const t = b.target;
+    const tout = this._tout || (this._tout = {});
+    tout.sprint = false; tout.crouch = false; tout.yaw = null; tout.graph = false; tout.arrived = false;
+    let graphMove = false;
+    b.navCtl = null;
+    const atPerch = b.holdNode != null && b.hold && Math.hypot(b.hold.x - s.position.x, b.hold.z - s.position.z) < 1.3 && Math.abs(b.hold.y - s.position.y) < 1.2;
 
     if (this.winner) {
       // celebrate / idle
+    } else if (b.mode !== 'fight' && b.mode !== 'cover' && this._tacticsDrive(bot, want, dt, tout)) {
+      // revive / supply-drop race / multi-level route / cover bound
+      sprint = tout.sprint; crouch = tout.crouch; graphMove = tout.graph;
+      if (tout.yaw !== null) desiredYaw = tout.yaw;
+      if (b.navCtl && b.navCtl.faceYaw != null) desiredYaw = b.navCtl.faceYaw;
+      if (b.alertBy && this.time - b.alertT < 1.5 && !t && want.lengthSq() < 1e-3) desiredYaw = yawTo(b.alertBy.position.x - s.position.x, b.alertBy.position.z - s.position.z);
     } else if (b.mode === 'cover' && b.coverSpot) {
       const dx = b.coverSpot.x - s.position.x, dz = b.coverSpot.z - s.position.z;
       const d = Math.hypot(dx, dz);
@@ -1048,6 +1117,8 @@ export class Battle {
       want.set(ux * fwd - uz * b.strafeDir * 0.9 + px, 0, uz * fwd + ux * b.strafeDir * 0.9 + pz);
       crouch = this.time < b.crouchUntil;
       if (crouch) want.multiplyScalar(0.3);
+      // holding a window / roof perch (or anywhere upstairs): stay put and peek instead of strafing off the edge
+      if (atPerch || this._elevated(s)) { want.set(0, 0, 0); crouch = ((this.time + b.index * 0.7) % 2.6) < 0.9; }
       const wdk = s.wdef();
       const scopedW = wdk.zoomSight && wdk.zoomSight.scoped;
       aim = scopedW ? true : (d > 25 && Math.random() < 0.9);
@@ -1076,9 +1147,9 @@ export class Battle {
           desiredYaw = yawTo(want.x, want.z);
           sprint = d > 18 && !(b.alertBy && this.time - b.alertT < 2);
         } else {
-          // holding: look around, crouch sometimes
-          if (b.lookYaw !== null) desiredYaw = b.lookYaw + Math.sin(this.time * 0.4 + b.index) * 0.5;
-          crouch = ((b.index + Math.floor(this.time / 4)) % 3) === 0;
+          // holding: look around, crouch sometimes (perches: watch the window's arc, duck more)
+          if (b.lookYaw !== null) desiredYaw = b.lookYaw + Math.sin(this.time * 0.4 + b.index) * (b.holdNode != null ? 0.35 : 0.5);
+          crouch = b.holdNode != null ? ((this.time + b.index) % 3.4) < 1.6 : ((b.index + Math.floor(this.time / 4)) % 3) === 0;
           if (b.alertBy && this.time - b.alertT < 3) desiredYaw = yawTo(b.alertBy.position.x - s.position.x, b.alertBy.position.z - s.position.z);
         }
       }
@@ -1088,16 +1159,16 @@ export class Battle {
     }
 
     // overrides: grenade evasion, unstick sidestep, whisker avoidance on the grid
-    if (this.time < b.evadeT) { want.copy(b.evadeDir); sprint = true; crouch = false; }
-    if (this.time < b.sideT) { want.copy(b.sideDir); }
+    if (this.time < b.evadeT) { want.copy(b.evadeDir); sprint = true; crouch = false; graphMove = false; }
+    if (this.time < b.sideT && !graphMove && !b.reviving) { want.copy(b.sideDir); }
     if (want.lengthSq() > 1e-4) {
       want.normalize();
-      this._whisker(s, want);
+      if (!graphMove && !this._elevated(s)) this._whisker(s, want);
       want.x += b.avoidDir.x * 0.8; want.z += b.avoidDir.z * 0.8;
       const l = Math.hypot(want.x, want.z);
       if (l > 1) { want.x /= l; want.z /= l; }
     }
-    b.wantMove = want.lengthSq() > 0.04 && !crouch;
+    b.wantMove = (want.lengthSq() > 0.04 && !crouch) || !!(b.navCtl && b.navCtl.moveZ);
     if (b.wantMove) b.stillT = 0; else b.stillT += dt;
 
     // turn toward desired yaw at the difficulty turn rate
@@ -1111,7 +1182,8 @@ export class Battle {
     inp.moveX = want.x * rx + want.z * rz;
     inp.yaw = s.yaw; inp.pitch = pitch;
     inp.sprint = sprint && !trigger; inp.crouch = crouch; inp.aim = aim;
-    inp.jump = b.jumpReq; b.jumpReq = false;
+    inp.jump = b.jumpReq && !graphMove; b.jumpReq = false;
+    if (b.navCtl) { if (b.navCtl.moveZ) { inp.moveZ = b.navCtl.moveZ; inp.moveX = 0; } if (b.navCtl.interact) inp.interact = true; }
     s.update(dt, inp);
     if (s.spec.melee) { this._heroTick(s, dt, _IDLE_CTL); return; }
 
@@ -1155,7 +1227,8 @@ export class Battle {
     const selfMove = Math.hypot(s.velocity.x, s.velocity.z) > 1.5 ? 0.35 : 0;
     const settle = 1 + 1.2 * Math.max(0, 1 - b.trackT / 1.5);
     const siegeDef = this.siege && s.team === this.siege.defender ? SIEGE.DEF_AIM : 1;
-    const errM = (d * D.aimErr * (1 + d / 70) + tSpeed * D.moveErr * (d / 25 + 0.4) + selfMove) * settle * (s.crouching ? 0.8 : 1) * siegeDef;
+    const pressure = (1 + 1.6 * (s.supp || 0)) * (1 + 0.4 * (this.events ? this.events.storm : 0));
+    const errM = (d * D.aimErr * (1 + d / 70) + tSpeed * D.moveErr * (d / 25 + 0.4) + selfMove) * settle * (s.crouching ? 0.8 : 1) * siegeDef * pressure;
     b.aimOffT -= dt;
     if (b.aimOffT <= 0) {
       b.aimOffT = rand(0.12, 0.3);
@@ -1167,7 +1240,7 @@ export class Battle {
     b._aimPitch = Math.atan2(dy, Math.hypot(dx, dz));
     b._aimPoint = b._aimPoint || new THREE.Vector3();
     b._aimPoint.copy(_tgt);
-    if (this.time < b.reactUntil || !b.visible) return false;
+    if (this.time < b.reactUntil || !b.visible || s._roll) return false;
     if (d > (wd.range || 150) * 0.95) return false;
     if (wd.splash && d < 6) return false;
     if (Math.abs(wrapAngle(b._aimYaw - s.yaw)) > 0.15) return false;
@@ -1286,7 +1359,11 @@ export class Battle {
       } else s.aimDirection(_dir);
       this._fireWeapon(s, w, _mz, _dir, 'auth', s.lastCharge, true);
     }
-    if (li.grenade && s.grenades > 0 && this._nadeCd <= 0) {
+    if (li.gadget) this.useGadget(s, li.aimRayOrigin, li.aimRayDir);
+    if (li.grenade && s.grenades > 0 && this._nadeCd <= 0 && s.throwable === 'mine') {
+      this._nadeCd = 0.9;
+      this.throwMineFrom(s, _v3.copy(li.aimRayDir || s.aimDirection(_v3)));
+    } else if (li.grenade && s.grenades > 0 && this._nadeCd <= 0) {
       this._nadeCd = 0.9;
       s.grenades--;
       const d = _v3.copy(li.aimRayDir || s.aimDirection(_v3)).normalize();
@@ -1395,6 +1472,7 @@ export class Battle {
     b.origin.copy(origin); b.dir.copy(dir); b.speed = speed; b.travel = 0; b.maxDist = range;
     b.dmg = dmg; b.headMul = headMul; b.color.setHex(color); b.colorHex = color; b.weapon = weapon;
     b.def = def; b.size = size || 1; b.smokeT = 0;
+    if (b.supList) b.supList.length = 0; else b.supList = [];
     if (b.size > 1.6) b.color.multiplyScalar(1.4);
     const hit = this.world.raycast(origin, dir, range);
     if (hit) { b.wallDist = hit.dist; b.wallPoint.copy(hit.point); if (hit.normal) b.wallNormal.copy(hit.normal); else b.wallNormal.copy(dir).negate(); }
@@ -1425,6 +1503,18 @@ export class Battle {
         if (b.team && t.team === b.team) continue;
         const r = this._hitTest(p0x, p0y, p0z, dx, dy, dz, t);
         if (r && r.s < bestS) { bestS = r.s; best = t; bestHead = r.head; }
+      }
+      // suppression: near misses on enemies (once per bolt per soldier)
+      if (b.team && L > 0) this._boltSuppress(b, p0x, p0y, p0z, dx, dy, dz, L, best);
+      // hard-light barriers stop bolts (both ways)
+      const gb = this.gadgets.barriers.length ? this.gadgets.segHit(p0x, p0y, p0z, dx, dy, dz) : null;
+      if (gb && gb.s < bestS) {
+        const hp = _v1.set(p0x + dx * gb.s, p0y + dy * gb.s, p0z + dz * gb.s);
+        b.travel = t0 + L * gb.s; b.active = false;
+        this._impact(hp, _v2.set(gb.bar.nx * -Math.sign(b.dir.x * gb.bar.nx + b.dir.z * gb.bar.nz || 1), 0, gb.bar.nz * -Math.sign(b.dir.x * gb.bar.nx + b.dir.z * gb.bar.nz || 1)), b.colorHex, true);
+        this.gadgets.damageBarrier(gb.bar, (b.def && (b.def.damage * (b.def.pellets ? 0.5 : 1) + (b.def.splash ? b.def.splash.dmg : 0))) || 15);
+        if (splash) this._boltSplash(b, hp, null);
+        continue;
       }
       // vehicles + destructible props
       const vh = this.vehicles.segHit(p0x, p0y, p0z, dx, dy, dz, b.shooter);
@@ -1467,6 +1557,26 @@ export class Battle {
     }
   }
 
+  /** Near-miss suppression from a bolt segment (affects enemy bots + the local player). */
+  _boltSuppress(b, p0x, p0y, p0z, dx, dy, dz, L, hitSoldier) {
+    const list = this._teamLists[ENEMY[b.team]];
+    if (!list) return;
+    const base = 0.11 * clamp(((b.def && b.def.damage) || 15) / 15, 0.6, 2.5) * (b.def && b.def.pellets ? 0.35 : 1);
+    for (const t of list) {
+      if (!t.alive || t === hitSoldier || t.isRemote || t._vehHidden || b.supList.includes(t)) continue;
+      const hx = t.position.x, hy = t.position.y + 1.5, hz = t.position.z;
+      const mx = p0x + dx * 0.5 - hx, my = p0y + dy * 0.5 - hy, mz = p0z + dz * 0.5 - hz, br = L * 0.5 + 3;
+      if (mx * mx + my * my + mz * mz > br * br) continue;
+      const s = segSphere(p0x, p0y, p0z, dx, dy, dz, hx, hy, hz, 2.8);
+      if (s < 0) continue;
+      const cx = p0x + dx * s - hx, cy = p0y + dy * s - hy, cz = p0z + dz * s - hz;
+      const d = Math.sqrt(cx * cx + cy * cy + cz * cz);
+      b.supList.push(t);
+      this._suppress(t, base * (1 - d / 2.8) + 0.02, b.shooter);
+      if (t._botRef && b.shooter) { const br2 = t._botRef.brain; if (!br2.target || !br2.visible) { br2.alertBy = b.shooter; br2.alertT = this.time; } }
+    }
+  }
+
   /** Explosive projectile detonation (rockets, tank shells). Damage only for 'auth' bolts. */
   _boltSplash(b, pos, directVeh, directSoldier) {
     const sp = b.def.splash;
@@ -1484,6 +1594,7 @@ export class Battle {
    */
   _blast(pos, radius, dmg, attacker, team, weapon, opts = {}) {
     const src = _bl2.copy(pos); src.y += 0.35;
+    if (this.world.addDecal && this.world.groundY && Math.abs(this.world.groundY(pos.x, pos.z, pos.y + 0.5) - pos.y) < 0.8) try { this.world.addDecal(_v6.set(pos.x, this.world.groundY(pos.x, pos.z, pos.y + 0.5), pos.z), UP, Math.min(3.5, radius * 0.45)); } catch (e) { /* ignore */ }
     const kbS = opts.kb ?? 10;
     for (const s of this._all) {
       if (!s.alive || s._vehHidden) continue;
@@ -1507,8 +1618,16 @@ export class Battle {
     const cam = this.world.camera;
     if (cam && cam.position.distanceToSquared(pos) > 250 * 250) return;
     if (this.world.spawnImpact) try { this.world.spawnImpact(pos, normal, color); } catch (e) { /* ignore */ }
+    if (!soldier && normal && this.world.addDecal) try { this.world.addDecal(pos, normal, 0.3); } catch (e) { /* ignore */ }
   }
 
+  /** Plasma burn / ion jam side effects of a hit (only on the peer that owns the victim). */
+  _hitEffects(victim, weaponName, attacker) {
+    if (!victim || !victim.alive || victim.isRemote) return;
+    const bw = BURN_BY_NAME.get(weaponName);
+    if (bw) { victim._burnT = bw.burn.dur; victim._burnDps = bw.burn.dps; victim._burnBy = attacker || null; }
+    if (weaponName === WEAPONS.ion.name) { victim._ionT = 2.5; victim.supp = Math.min(1, (victim.supp || 0) + 0.4); }
+  }
   _boltHit(b, victim, head, pos) {
     const shooter = b.shooter;
     let dmg = b.dmg * (head ? b.headMul : 1) * falloffMul(b.def, b.travel);
@@ -1518,10 +1637,11 @@ export class Battle {
   }
 
   // Central damage routing. attacker may be null.
-  _damageSoldier(victim, dmg, head, attacker, weapon, fromPos, kb, force = false) {
+  _damageSoldier(victim, dmg, head, attacker, weapon, fromPos, kb, force = false, noFx = false) {
     if (!victim.alive || dmg <= 0) return;
     if (victim._vehHidden && !force) return;
     const kind = this._kind(victim);
+    if (!noFx && (kind === 'local' || (kind === 'bot' && this.authority))) this._hitEffects(victim, weapon, attacker);
     const byLocal = attacker && attacker === this.local;
     let killed = false;
     const fp = fromPos ? fromPos.clone() : null;
@@ -1586,12 +1706,17 @@ export class Battle {
       this._emit('score', { pts: SCORE.kill + (head ? SCORE.head : 0), label: head ? 'HEADSHOT' : 'KILL' });
       if (defend) this._emit('score', { pts: SCORE.defend, label: 'DEFEND' });
     }
-    if (victim.vehicle) this.vehicles.exit(victim, true);
+    if (victim.vehicle) { victim._noRevive = true; this.vehicles.exit(victim, true); }
+    this._markDowned(victim);
+    victim._burnT = 0;
     this.props.dropWeapon(victim);
     this._heroOnDeath(victim, killer, head);
     if (victim._botRef) {
-      victim._botRef.brain.respawnT = this.respawnDelay(victim.team);
+      const br = victim._botRef.brain;
+      br.respawnT = this.respawnDelay(victim.team);
       this._setTarget(victim._botRef, null);
+      if (br.holdNode != null && this._perchClaim && this._perchClaim.get(br.holdNode) === victim._botRef) this._perchClaim.delete(br.holdNode);
+      br.route = null; br.holdNode = null; br.reviving = null; br.dropGoal = null; br.bound = null; br.healPt = null;
     }
     // drop bots targeting the victim
     for (const bot of this.bots) if (bot.brain.target === victim) this._setTarget(bot, null);
@@ -1772,7 +1897,7 @@ export class Battle {
       }
       if (!team && p.contested) { /* frozen */ }
       else if (team) {
-        const mult = Math.min(CAP_MULT_MAX, 1 + 0.5 * (n - 1));
+        const mult = Math.min(CAP_MULT_MAX, 1 + 0.5 * (n - 1)) * (this.events && this.events.isOverload(p.id) ? 2 : 1);
         const sign = team === 'blue' ? 1 : -1;
         const before = p.progress;
         const stageT = siege && team === siege.attacker ? SIEGE.STAGE_T : CAP_STAGE_T;
@@ -1806,7 +1931,7 @@ export class Battle {
     for (const [s, t] of p.contrib || []) {
       if (s.team !== p.owner || this.time - t > 25) continue;
       const on = s.alive && s.position.distanceTo(p.position) <= CAP_RADIUS + 1;
-      const pts = on ? SCORE.capture : SCORE.assist;
+      const pts = (on ? SCORE.capture : SCORE.assist) * (this.events && this.events.isOverload(p.id) ? 2 : 1);
       this._stat(s, !!s._botRef).score += pts;
       if (on) this.capStats.set(s.id, (this.capStats.get(s.id) || 0) + 1);
       if (s === this.local) { this.score += pts; if (on) this._localCapture(); this._emit('score', { pts, label: on ? 'CAPTURE' : 'CAPTURE ASSIST' }); }
@@ -1913,7 +2038,7 @@ export class Battle {
     if (this._bleedAcc < BLEED_INTERVAL) return;
     this._bleedAcc -= BLEED_INTERVAL;
     let b = 0, r = 0;
-    for (const p of this.points) { if (p.owner === 'blue') b++; else if (p.owner === 'red') r++; }
+    for (const p of this.points) { const w = this.events && this.events.isOverload(p.id) ? 2 : 1; if (p.owner === 'blue') b += w; else if (p.owner === 'red') r += w; }
     if (b < r) this.tickets.blue = Math.max(0, this.tickets.blue - (r - b));
     else if (r < b) this.tickets.red = Math.max(0, this.tickets.red - (b - r));
     this._checkWin();
@@ -1929,7 +2054,8 @@ export class Battle {
       const a = s.anim || {};
       return [s.id, r2(s.position.x), r2(s.position.y), r2(s.position.z), r3(s.yaw), r3(s.pitch), Math.round(s.hp),
         s.alive ? 1 : 0, CLASS_KEYS.indexOf(s.classKey), packAnim(s), s.team === 'blue' ? 0 : 1,
-        (a.swingId || 0) * 4 + (a.combo || 0), s.weaponKey || 0, (a.slide ? 1 : 0) | (a.mantle >= 0 ? 2 : 0) | (a.reload ? 4 : 0) | (a.fling ? 8 : 0) | (a.roll > 0.5 ? 16 : 0)];
+        (a.swingId || 0) * 4 + (a.combo || 0), s.weaponKey || 0, (a.slide ? 1 : 0) | (a.mantle >= 0 ? 2 : 0) | (a.reload ? 4 : 0) | (a.fling ? 8 : 0) | (a.roll > 0.5 ? 16 : 0)
+          | (a.ladder ? 32 : 0) | (a.zip ? 64 : 0) | (a.grapple ? 128 : 0)];
     });
     const snap = {
       t: Math.round(typeof performance !== 'undefined' ? performance.now() : this.time * 1000), // sender clock (net clock sync)
@@ -1943,6 +2069,8 @@ export class Battle {
       winner: this.winner,
     };
     if (this._nadeLog.length) { snap.gn = this._nadeLog.slice(); this._nadeLog.length = 0; }
+    snap.evs = this.events.pack();
+    if (this._callLog.length) { snap.co = this._callLog.slice(); this._callLog.length = 0; }
     const vfx = this.vehicles.takeShotLog(); if (vfx) snap.vf = vfx;
     if (this.siege) snap.sg = [this.siege.stage, Math.round(this.siege.timer * 10) / 10, this.siege.overtime ? 1 : 0];
     if (this._snapCount % 10 === 1) snap.cp = [...this.capStats.entries()];
@@ -1981,10 +2109,10 @@ export class Battle {
       };
       if (hx !== undefined) { st.si = hx >> 2; st.cb = hx & 3; }
       if (wk) st.w = wk;
-      if (fl !== undefined) { st.sd = fl & 1; st.mt = (fl >> 1) & 1; st.rl = (fl >> 2) & 1; st.fl = (fl >> 3) & 1; st.ro = (fl >> 4) & 1; }
+      if (fl !== undefined) { st.sd = fl & 1; st.mt = (fl >> 1) & 1; st.rl = (fl >> 2) & 1; st.fl = (fl >> 3) & 1; st.ro = (fl >> 4) & 1; st.ld = (fl >> 5) & 1; st.zp = (fl >> 6) & 1; st.gp = (fl >> 7) & 1; }
       const wasAlive = bot.soldier.alive;
       bot.soldier.pushState(st, nowMs);
-      if (wasAlive && !bot.soldier.alive) { this.props.dropWeapon(bot.soldier); bot.soldier.anim.fling = !!(st.fl); }
+      if (wasAlive && !bot.soldier.alive) { this.props.dropWeapon(bot.soldier); bot.soldier.anim.fling = !!(st.fl); this._markDowned(bot.soldier); }
       if (!wasAlive && bot.soldier.alive) bot.soldier.anim.fling = false;
       const st0 = this.stats.get(id);
       if (st0 && st0.classKey !== bot.soldier.classKey) st0.classKey = bot.soldier.classKey;
@@ -2020,6 +2148,8 @@ export class Battle {
       this.siege.stage = snap.sg[0]; this.siege.timer = snap.sg[1]; this.siege.overtime = !!snap.sg[2];
       if (this.siege.stage !== st0 && this.siege.stage < SIEGE.STAGES.length) this._emit('siegeStage', { stage: this.siege.stage, ids: SIEGE.STAGES[this.siege.stage].slice(), bonus: SIEGE.BONUS });
     }
+    if (snap.evs !== undefined) this.events.applyPack(snap.evs);
+    for (const [tm, text] of snap.co || []) this._emit('callout', { team: tm ? 'red' : 'blue', text });
     if (snap.veh) this.vehicles.applySnap(snap.veh, snap.t);
     if (snap.vf) this.vehicles.showShotLog(snap.vf);
     if (snap.pd) this.props.applyDestroyed(snap.pd);
@@ -2028,7 +2158,11 @@ export class Battle {
       const [seq, killer, victim, killerTeam, victimTeam, weapon, head, killerId, victimId] = f;
       if (this._seenFeed.has(seq)) continue;
       this._seenFeed.add(seq);
-      this.killFeed.push({ killer, victim, killerTeam, victimTeam, weapon, time: this.time, head: !!head, killerId, victimId, seq });
+      this.killFeed.push({ killer, victim, killerTeam, victimTeam, weapon, time: this.time, head: !!head, killerId, victimId, seq, revive: weapon === 'REVIVE' });
+      if (weapon === 'REVIVE') {
+        if (this.local && killerId === this.local.id) { this.score += 75; this._emit('score', { pts: 75, label: 'REVIVE' }); }
+        continue;
+      }
       if (this.local && killerId === this.local.id && victimId !== killerId) {
         this.kills++;
         const vs = this._findSoldier(victimId);
@@ -2309,7 +2443,7 @@ export class Battle {
     this.boltMesh.material.dispose();
     if (this.fx) { for (const o of this.orbitals) this.fx.orbitalEnd(o.fxh); this.fx.dispose(); }
     for (const g of this._nadeGeo) g.dispose();
-    try { this.vehicles.dispose(); this.props.dispose(); } catch (e) { /* ignore */ }
+    try { this.vehicles.dispose(); this.props.dispose(); this.gadgets.dispose(); this.events.dispose(); } catch (e) { /* ignore */ }
     for (const m of this._nadeMats) m.dispose();
     this.onEvent = null;
   }
@@ -2317,3 +2451,6 @@ export class Battle {
 
 // Hero units, killstreaks, orbital strikes (heroes.js). Descriptors keep the getters intact.
 Object.defineProperties(Battle.prototype, Object.getOwnPropertyDescriptors(heroMethods));
+// v3: gadgets + revives (gadgets.js) and bot tactics / multi-level navigation (bottactics.js)
+Object.defineProperties(Battle.prototype, Object.getOwnPropertyDescriptors(gadgetMethods));
+Object.defineProperties(Battle.prototype, Object.getOwnPropertyDescriptors(tacticMethods));

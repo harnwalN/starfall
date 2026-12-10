@@ -3,7 +3,7 @@
 // Original designs only (Vanguard Accord: sand/olive armor + cyan visor band; Hollow Throne: dark angular
 // gunmetal armor + red optic slits).
 import * as THREE from 'three';
-import { WEAPONS, SIGHTS, WeaponState, defaultLoadout, sanitizeLoadout, fovForZoom } from './weapons.js';
+import { WEAPONS, SIGHTS, WeaponState, defaultLoadout, sanitizeLoadout, fovForZoom, GADGETS, CLASS_GADGET, THROWABLES } from './weapons.js';
 import { LocalTiming, InterpTrack, ErrorSmoother, PoseHistory } from './netsync.js';
 
 const DEG = Math.PI / 180;
@@ -14,6 +14,11 @@ const STAND_EYE = 1.6, CROUCH_EYE = 1.1;
 const STAND_HEAD = 1.65, CROUCH_HEAD = 1.15;
 const STAND_SHOULDER = 1.42, CROUCH_DROP = 0.27;
 const PITCH_LIMIT = 85 * DEG;
+// v3 movement
+export const MOVE = {
+  ROLL_SPEED: 9.5, ROLL_TIME: 0.46, ROLL_CD: 1.6, LADDER_SPEED: 3.2, ZIP_MAX: 17, ZIP_ACCEL: 8, ZIP_HANG: 2.0,
+  ACCEL: 44, ACCEL_REVERSE: 74, DECEL: 32, REVIVE_HP: 0.4,
+};
 
 const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -29,21 +34,21 @@ export const CLASSES = {
   TROOPER: {
     key: 'TROOPER', name: 'Trooper', description: 'Balanced line infantry. Carbine, burst rifle or scatter blaster; solid armor, good mobility.',
     hp: 100, walkSpeed: 4.6, sprintSpeed: 7.2, crouchSpeed: 2.2, jumpSpeed: 6.8, radius: 0.4, height: 1.8,
-    bulk: 1.0, muzzle: [0.13, -0.09, -0.82],
+    bulk: 1.0, muzzle: [0.13, -0.09, -0.82], gadget: 'barrier',
     weapon: WEAPONS.carbine,
     jet: { cost: 0.5, up: 8.0, fwd: 4.2, regen: 0.3 },
   },
   HEAVY: {
     key: 'HEAVY', name: 'Heavy', description: 'Slow and tough. Rotary repeater, charge rifle or rocket launcher — the anti-armor class.',
     hp: 150, walkSpeed: 3.8, sprintSpeed: 5.8, crouchSpeed: 1.8, jumpSpeed: 6.0, radius: 0.4, height: 1.8,
-    bulk: 1.22, muzzle: [0.17, -0.29, -0.9],
+    bulk: 1.22, muzzle: [0.17, -0.29, -0.9], gadget: 'ion',
     weapon: WEAPONS.rotary,
     jet: { cost: 0.8, up: 7.0, fwd: 3.0, regen: 0.22 },
   },
   SCOUT: {
     key: 'SCOUT', name: 'Scout', description: 'Fast and fragile. Marksman rifle, scoped long rifle or SMG. Big headshot bonus.',
     hp: 80, walkSpeed: 5.2, sprintSpeed: 8.2, crouchSpeed: 2.6, jumpSpeed: 7.4, radius: 0.4, height: 1.8,
-    bulk: 0.9, muzzle: [0.13, -0.08, -1.16],
+    bulk: 0.9, muzzle: [0.13, -0.08, -1.16], gadget: 'grapple',
     weapon: WEAPONS.dmr,
     jet: { cost: 0.34, up: 9.4, fwd: 5.6, regen: 0.4 },
   },
@@ -593,7 +598,7 @@ export function buildSoldierMesh(team, classKey) {
   const st = {
     crouch: 0, aim: 0, sprint: 0, air: 0, speed: 0, recoil: 0, flinch: 0, death: 0, deathDir: 1, deathRoll: 0,
     visY: null, legYaw: 0, spinAngle: 0, initialized: false, wasDead: false, jet: 0, tumble: 0, time: 0,
-    swap: 0, reload: 0, slide: 0, roll: 0, rollT: 1, mantle: 0, fling: 0,
+    swap: 0, reload: 0, slide: 0, roll: 0, rollT: 1, mantle: 0, fling: 0, ladder: 0, zip: 0, rollDir: 0,
   };
 
   function animate(s, dt) {
@@ -625,7 +630,9 @@ export function buildSoldierMesh(team, classKey) {
     st.reload = damp(st.reload, a.reload ? 1 : 0, 10, dt);
     st.slide = damp(st.slide, a.slide ? 1 : 0, 14, dt);
     st.mantle = damp(st.mantle, a.mantle >= 0 ? 1 : 0, 16, dt);
-    if (a.roll > 0.9 && st.rollT >= 1) st.rollT = 0;
+    st.ladder = damp(st.ladder, a.ladder ? 1 : 0, 14, dt);
+    st.zip = damp(st.zip, a.zip ? 1 : 0, 14, dt);
+    if (a.roll > 0.9 && st.rollT >= 1) { st.rollT = 0; st.rollDir = a.rollDir || 0; }
     if (st.rollT < 1) st.rollT = Math.min(1, st.rollT + dt / 0.55);
     const speed = a.speed || 0;
     st.speed = damp(st.speed, speed, 10, dt);
@@ -665,6 +672,13 @@ export function buildSoldierMesh(team, classKey) {
     const mt = st.mantle;
     lT = lT * (1 - mt) + 1.3 * mt; lS = lS * (1 - mt) - 1.5 * mt;
     rT = rT * (1 - mt) + 0.4 * mt; rS = rS * (1 - mt) - 0.9 * mt;
+    // ladder: alternating climb; zipline: legs dangle
+    const ld = st.ladder, zp = st.zip;
+    if (ld > 0.01) {
+      lT = lT * (1 - ld) + (0.95 + 0.45 * Math.sin(ph)) * ld; lS = lS * (1 - ld) - (1.15 + 0.45 * Math.max(0, Math.cos(ph))) * ld;
+      rT = rT * (1 - ld) + (0.95 + 0.45 * Math.sin(ph + Math.PI)) * ld; rS = rS * (1 - ld) - (1.15 + 0.45 * Math.max(0, -Math.cos(ph))) * ld;
+    }
+    if (zp > 0.01) { lT = lT * (1 - zp) + 0.4 * zp; rT = rT * (1 - zp) + 0.1 * zp; lS = lS * (1 - zp) - 0.35 * zp; rS = rS * (1 - zp) - 0.6 * zp; }
 
     const bob = -Math.abs(Math.cos(ph)) * 0.035 * move * (1 + run) * (1 - ai);
     let bodyY = bob - CROUCH_DROP * c - 0.5 * sl;
@@ -680,6 +694,7 @@ export function buildSoldierMesh(team, classKey) {
       - st.swap * 0.9 - st.reload * 0.35;
     arms.rotation.y = lowReady * 0.5 + Math.sin(ph) * 0.1 * lowReady + st.reload * 0.25;
     arms.rotation.z = lowReady * -0.25 - st.reload * 0.3;
+    if (st.ladder > 0.01) { const ld = st.ladder; arms.rotation.x = arms.rotation.x * (1 - ld) + (1.75 + 0.22 * Math.sin(ph)) * ld; arms.rotation.y *= 1 - ld; arms.rotation.z *= 1 - ld; }
     arms.position.set(-0.03 * st.aim, ARMS_Y + 0.02 * st.aim, 0.07 * st.recoil);
     gunPivot.rotation.z = st.reload * Math.sin(st.time * 9) * 0.12;
 
@@ -710,7 +725,8 @@ export function buildSoldierMesh(team, classKey) {
       // landing roll: one forward somersault
       if (st.rollT < 1) {
         const r = st.rollT, e = r < 0.5 ? 2 * r * r : 1 - Math.pow(-2 * r + 2, 2) / 2;
-        body.rotation.set(-Math.PI * 2 * e, 0, 0);
+        const rd = st.rollDir || 0;
+        body.rotation.set(-Math.PI * 2 * e * Math.cos(rd), 0, Math.PI * 2 * e * Math.sin(rd));
         bodyY += -0.55 * Math.sin(Math.PI * r);
         body.position.z = 0;
         lT = lT * 0.3 + 1.4; rT = rT * 0.3 + 1.2; lS = -1.9; rS = -1.9;
@@ -1275,7 +1291,15 @@ export class Soldier {
     this._slide = null; this._mantle = null; this._mantleProbeT = 0; this._apexY = this.position.y; this.lastCharge = 1;
     this.vehicle = null; this.seat = -1;
     this.anim.swap = 0; this.anim.reload = false; this.anim.slide = false; this.anim.mantle = -1; this.anim.roll = 0; this.anim.fling = false;
+    this.anim.ladder = false; this.anim.zip = false; this.anim.rollDir = 0; this.anim.grapple = false;
+    this.gadgetCd = 0; this.rollCd = 0; this._roll = null; this._ladder = null; this._zip = null; this._grapple = null;
+    this.landKick = 0; this._landSlow = 0; this._slideBuf = 0; this.supp = 0; this._stash = null;
   }
+  /** Gadget key for the current class (null for heroes). */
+  get gadgetKey() { return this.spec.hero ? null : (this.spec.gadget || CLASS_GADGET[this.classKey] || null); }
+  get gadget() { return GADGETS[this.gadgetKey] || null; }
+  /** Throwable type for the current loadout ('thermal' | 'mine'). */
+  get throwable() { return (this.loadout && this.loadout.throwable) || 'thermal'; }
 
   setClass(classKey) {
     this.classKey = CLASSES[classKey] ? classKey : 'TROOPER';
@@ -1290,18 +1314,20 @@ export class Soldier {
   _applyLoadout(lo) {
     this.loadout = lo;
     this.slots = [new WeaponState(lo.primary), new WeaponState(lo.sidearm)];
-    this.slot = 0; this.swapT = 0; this.spin = 0;
+    this.slot = 0; this.swapT = 0; this.spin = 0; this._stash = null;
+    this.grenades = (THROWABLES[lo.throwable] || THROWABLES.thermal).count;
   }
   /** Choose a loadout for the current class (takes effect immediately with full ammo). */
-  setLoadout(primary, sidearm) {
+  setLoadout(primary, sidearm, throwable) {
     if (this.spec.hero) return;
-    const lo = sanitizeLoadout(this.classKey, { primary, sidearm });
+    const lo = sanitizeLoadout(this.classKey, { primary, sidearm, throwable: throwable || (this.loadout && this.loadout.throwable) });
     this.loadoutPrefs[this.classKey] = lo;
     this._applyLoadout(lo);
   }
   /** Picked-up weapon replaces the primary until the next respawn. */
   takeWeapon(key) {
     if (this.spec.hero || !WEAPONS[key]) return false;
+    if (WEAPONS[key].power && this.slots[0] && !this.slots[0].def.power) this._stash = this.slots[0]; // primary comes back when the power weapon runs dry
     this.slots[0] = new WeaponState(key);
     this.switchSlot(0, true);
     return true;
@@ -1325,7 +1351,182 @@ export class Soldier {
   toggleSlot() { return this.switchSlot(this.slot === 0 ? 1 : 0); }
   reload() { const w = this.weapon; return !!(w && this.alive && this.swapT <= 0 && w.startReload()); }
   /** Supply crate: full cells / reserve, vented weapons, grenades. */
-  resupply() { for (const w of this.slots || []) w.refill(); this.grenades = this.spec.grenades ?? 2; }
+  resupply() { for (const w of this.slots || []) if (!w.def.power) w.refill(); this.grenades = this.spec.grenades ?? (THROWABLES[this.throwable] || THROWABLES.thermal).count; }
+
+  // ------------------------------------------------------------------ v3 movement: roll, ladders, ziplines, grapple
+  /** Dodge roll along a world-space horizontal direction (falls back to forward). Short cooldown, crouched hitbox, no firing. */
+  startRoll(dx, dz) {
+    if (!this.alive || this.hero || this.rollCd > 0 || this._roll || this._mantle || this._ladder || this._zip || this._grapple || this.vehicle || this.knocked) return false;
+    if (!this.grounded && this._coyote <= 0) return false;
+    let l = Math.hypot(dx, dz);
+    if (l < 1e-3) { dx = -Math.sin(this.yaw); dz = -Math.cos(this.yaw); l = 1; }
+    dx /= l; dz /= l;
+    const hs = Math.hypot(this.velocity.x, this.velocity.z);
+    this._roll = { t: 0, dur: MOVE.ROLL_TIME, dx, dz, v0: Math.max(MOVE.ROLL_SPEED * (this.classKey === 'HEAVY' ? 0.85 : this.classKey === 'SCOUT' ? 1.08 : 1), hs * 1.05) };
+    this.rollCd = MOVE.ROLL_CD; this.crouching = true; this.sprinting = false;
+    this._slide = null; this.anim.slide = false;
+    const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw), rx = Math.cos(this.yaw), rz = -Math.sin(this.yaw);
+    this.anim.rollDir = Math.atan2(-(dx * rx + dz * rz), dx * fx + dz * fz);
+    this.anim.roll = 1; this.anim.rollSeq = (this.anim.rollSeq || 0) + 1; this.anim.dodgeSeq = (this.anim.dodgeSeq || 0) + 1;
+    return true;
+  }
+  /** Ladder within reach (in front of its wall face, inside its width, below its top). */
+  ladderNear(maxOut = 1.1) {
+    const Ls = this.world && this.world.ladders;
+    if (!Ls) return null;
+    const p = this.position;
+    for (const L of Ls) {
+      const rx = p.x - L.x, rz = p.z - L.z;
+      const out = rx * L.nx + rz * L.nz;
+      if (out < -0.05 || out > maxOut) continue;
+      const lat = rx * -L.nz + rz * L.nx;
+      if (Math.abs(lat) > (L.w || 0.9) * 0.5 + 0.3) continue;
+      if (p.y < L.y0 - 0.4 || p.y > L.y1 - 0.3) continue;
+      return L;
+    }
+    return null;
+  }
+  /** Ladder whose top is right behind us (climb down from a roof with X). */
+  ladderTopNear() {
+    const Ls = this.world && this.world.ladders;
+    if (!Ls) return null;
+    const p = this.position;
+    for (const L of Ls) {
+      if (Math.abs(p.y - L.y1) > 0.45) continue;
+      const rx = p.x - L.x, rz = p.z - L.z, out = rx * L.nx + rz * L.nz;
+      if (out > 0.2 || out < -1.4) continue;
+      if (Math.abs(rx * -L.nz + rz * L.nx) > (L.w || 0.9) * 0.5 + 0.4) continue;
+      return L;
+    }
+    return null;
+  }
+  grabLadder(L) {
+    if (!L || !this.alive || this.hero || this.vehicle || this._ladder || this._zip || this._mantle) return false;
+    this._ladder = { L, t: 0 }; this._roll = null; this._grapple = null; this._slide = null; this.anim.slide = false;
+    this.velocity.set(0, 0, 0); this.grounded = false; this.crouching = false; this.anim.ladder = true;
+    return true;
+  }
+  _updateLadder(dt, inp) {
+    const Ld = this._ladder, L = Ld.L, p = this.position, v = this.velocity;
+    Ld.t += dt;
+    const up = this.alive ? clamp(inp.moveZ || 0, -1, 1) : 0;
+    const release = (vx, vy, vz) => { this._ladder = null; this.anim.ladder = false; v.set(vx, vy, vz); this.grounded = false; this._coyote = 0; this._apexY = p.y; };
+    if (!this.alive) { release(0, 0, 0); return; }
+    if ((inp.jump && Ld.t > 0.15) || inp.crouch && !this._ladderCrouch) { release(L.nx * 3.6, inp.jump ? 4.2 : 0, L.nz * 3.6); return; }
+    this._ladderCrouch = !!inp.crouch;
+    const tx = -L.nz, tz = L.nx;
+    const lat = clamp((p.x - L.x) * tx + (p.z - L.z) * tz, -0.22, 0.22);
+    const k = Math.min(1, dt * 14);
+    p.x += (L.x + L.nx * 0.45 + tx * lat - p.x) * k; p.z += (L.z + L.nz * 0.45 + tz * lat - p.z) * k;
+    const sp = MOVE.LADDER_SPEED * (this.classKey === 'HEAVY' ? 0.85 : this.classKey === 'SCOUT' ? 1.15 : 1);
+    v.set(0, up * sp, 0);
+    p.y += v.y * dt;
+    if (up > 0 && p.y >= L.y1 - 0.05) {
+      // top out onto the roof / platform behind the ladder
+      p.y = Math.min(p.y, L.y1);
+      const to = new THREE.Vector3(L.x - L.nx * 0.75, L.y1, L.z - L.nz * 0.75);
+      this._ladder = null; this.anim.ladder = false;
+      this._mantle = { t: 0, dur: 0.32, from: p.clone(), to, peak: L.y1 + 0.25, vault: false, speed: 1.5, dx: -L.nx, dz: -L.nz };
+      this.anim.mantle = 0; this.anim.mantleSeq = (this.anim.mantleSeq || 0) + 1;
+      return;
+    }
+    p.y = Math.min(p.y, L.y1);
+    const g = this._support(p.x, p.z, p.y, 0);
+    if (p.y <= g + 0.01 && up <= 0) { p.y = g; this._ladder = null; this.anim.ladder = false; this.grounded = true; v.set(0, 0, 0); return; }
+    this.grounded = false; this._apexY = p.y; this._lastGroundY = p.y;
+    this.anim.phase = (this.anim.phase + Math.abs(v.y) * 2.4 * dt) % (Math.PI * 200);
+  }
+  /** Grab the nearest zipline cable within reach of the hands; rides toward its lower end. */
+  tryZip() {
+    const Zs = this.world && this.world.ziplines;
+    if (!Zs || !this.alive || this.hero || this.vehicle || this._zip || this._ladder || this._mantle) return false;
+    const p = this.position, hx = p.x, hy = p.y + MOVE.ZIP_HANG, hz = p.z;
+    let best = null, bd = 1.8;
+    for (const Z of Zs) {
+      const ax = Z.a[0], ay = Z.a[1], az = Z.a[2], dx = Z.b[0] - ax, dy = Z.b[1] - ay, dz = Z.b[2] - az;
+      const L2 = dx * dx + dy * dy + dz * dz;
+      const t = clamp(((hx - ax) * dx + (hy - ay) * dy + (hz - az) * dz) / L2, 0, 1);
+      const dist = Math.hypot(ax + dx * t - hx, ay + dy * t - hy, az + dz * t - hz);
+      const dir = ay >= Z.b[1] ? 1 : -1;
+      if ((dir > 0 && t > 0.9) || (dir < 0 && t < 0.1)) continue;
+      if (dist < bd) { bd = dist; best = { Z, t, dir, len: Math.sqrt(L2) }; }
+    }
+    if (!best) return false;
+    const c = best.Z, ux = (c.b[0] - c.a[0]) / best.len * best.dir, uz = (c.b[2] - c.a[2]) / best.len * best.dir;
+    const along = this.velocity.x * ux + this.velocity.z * uz;
+    this._zip = { Z: best.Z, s: best.t * best.len, len: best.len, dir: best.dir, speed: Math.max(5, along), t: 0 };
+    this._roll = null; this._grapple = null; this._slide = null; this._ladder = null;
+    this.anim.slide = false; this.anim.zip = true; this.anim.ladder = false; this.crouching = false;
+    this.grounded = false;
+    return true;
+  }
+  _updateZip(dt, inp) {
+    const Zp = this._zip, Z = Zp.Z, p = this.position, v = this.velocity;
+    Zp.t += dt;
+    const release = (k, vy) => { this._zip = null; this.anim.zip = false; v.x *= k; v.z *= k; v.y = vy; this.grounded = false; this._coyote = 0; this._apexY = p.y; this._airBoost = Math.hypot(v.x, v.z); };
+    if (!this.alive) { release(0, 0); return; }
+    if (inp.jump && Zp.t > 0.2) { release(0.9, 3.5); return; }
+    Zp.speed = Math.min(MOVE.ZIP_MAX, Zp.speed + MOVE.ZIP_ACCEL * dt);
+    Zp.s += Zp.dir * Zp.speed * dt;
+    const u = clamp(Zp.s / Zp.len, 0, 1);
+    const ux = (Z.b[0] - Z.a[0]) / Zp.len, uy = (Z.b[1] - Z.a[1]) / Zp.len, uz = (Z.b[2] - Z.a[2]) / Zp.len;
+    v.set(ux * Zp.dir * Zp.speed, uy * Zp.dir * Zp.speed, uz * Zp.dir * Zp.speed);
+    p.set(Z.a[0] + (Z.b[0] - Z.a[0]) * u, Z.a[1] + (Z.b[1] - Z.a[1]) * u - MOVE.ZIP_HANG, Z.a[2] + (Z.b[2] - Z.a[2]) * u);
+    this.grounded = false; this._apexY = p.y; this._lastGroundY = p.y;
+    const w = this.world;
+    const g = w && w.groundY ? this._support(p.x, p.z, p.y, 0) : -1e9;
+    if (p.y < g) { p.y = g; if (Zp.t > 0.35) { release(0.55, 0); this.grounded = true; return; } }
+    if ((Zp.dir > 0 && u >= 0.985) || (Zp.dir < 0 && u <= 0.015)) release(0.55, 1.2);
+  }
+  /** Scout tether: reel toward a world point (normal = surface normal there). */
+  startGrapple(point, normal) {
+    if (!this.alive || this.hero || this.vehicle || this._ladder || this._zip || this._mantle || this.knocked || !point) return false;
+    const n = normal || _UP;
+    const top = n.y > 0.6;
+    const tgt = top ? new THREE.Vector3(point.x, point.y + 1.1, point.z)   // aim above the floor point so we arc over parapets
+      : new THREE.Vector3(point.x + n.x * 0.55, point.y - 1.25, point.z + n.z * 0.55);
+    const hd = Math.hypot(point.x - this.position.x, point.z - this.position.z) || 1;
+    this._grapple = { t: 0, tgt, anchor: point.clone ? point.clone() : new THREE.Vector3(point.x, point.y, point.z), top, dx: (point.x - this.position.x) / hd, dz: (point.z - this.position.z) / hd, stuck: 0 };
+    this._roll = null; this._slide = null; this.anim.slide = false; this.anim.grapple = true;
+    this.grounded = false; this._coyote = 0;
+    return true;
+  }
+  _updateGrapple(dt, inp) {
+    const G = this._grapple, p = this.position, v = this.velocity, w = this.world;
+    G.t += dt;
+    const end = (tryLedge) => {
+      this._grapple = null; this.anim.grapple = false;
+      v.multiplyScalar(0.35); v.y = Math.max(v.y, 1.5);
+      this.grounded = false; this._apexY = p.y; this._lastGroundY = p.y;
+      if (tryLedge) { this._mantleProbeT = 0; if (this._tryMantle(G.dx, G.dz, true)) return; }
+    };
+    if (!this.alive || (inp.jump && G.t > 0.2)) { end(false); return; }
+    const dx = G.tgt.x - p.x, dy = G.tgt.y - p.y, dz = G.tgt.z - p.z, dist = Math.hypot(dx, dy, dz);
+    if (dist < 0.8 || G.t > 1.8) { end(true); return; }
+    const sp = Math.min(GADGETS.grapple.speed, 7 + G.t * 45);
+    v.set(dx / dist * sp, dy / dist * sp, dz / dist * sp);
+    _prev.copy(p);
+    p.x += v.x * dt; p.y += v.y * dt; p.z += v.z * dt;
+    if (w && w.resolveCollision) w.resolveCollision(p, this.spec.radius, this.spec.height);
+    const sup = this._support(p.x, p.z, p.y, this.spec.radius);
+    if (p.y < sup) p.y = sup;
+    if (w && w.bounds) { const b = w.bounds; p.x = clamp(p.x, b.minX + 0.4, b.maxX - 0.4); p.z = clamp(p.z, b.minZ + 0.4, b.maxZ - 0.4); }
+    const got = _prev.distanceTo(p), want = sp * dt;
+    G.stuck = got < want * 0.3 ? G.stuck + dt : 0;
+    if (G.stuck > 0.12) { end(true); return; }
+    this.grounded = false; this._apexY = p.y; this._lastGroundY = p.y;
+  }
+  /** Bring a downed soldier back where they fell (ally revive). Keeps ammo / cooldowns. */
+  revive(hpFrac = MOVE.REVIVE_HP) {
+    if (this.alive) return false;
+    const pos = this.position.clone(), yaw = this.yaw;
+    const slots = this.slots, slot = this.slot, gren = this.grenades, gcd = this.gadgetCd, stash = this._stash, lo = this.loadout;
+    this.respawn(pos, yaw);
+    if (slots && slots.length) { this.slots = slots; this.slot = slot; this.loadout = lo; for (const w of slots) w.cancelReload(); }
+    this.grenades = gren; this.gadgetCd = gcd; this._stash = stash;
+    this.hp = Math.max(1, this.spec.hp * hpFrac);
+    return true;
+  }
 
   /** External velocity impulse (explosions, slams). Knocked soldiers are airborne with very limited air control. */
   applyImpulse(x, y, z) {
@@ -1378,7 +1579,7 @@ export class Soldier {
 
   _tryJet(dirX, dirZ) {
     const J = this.spec.jet;
-    if (!J || this._jetCd > 0 || this.knocked || this._slam || this._dash || this.jetFuel < J.cost - 1e-6) return false;
+    if (!J || this._jetCd > 0 || this.knocked || this._slam || this._dash || this._ionT > 0 || this.jetFuel < J.cost - 1e-6) return false;
     this.jetFuel = Math.max(0, this.jetFuel - J.cost);
     this._jetCd = 0.3; this._jetRegenT = 0.7;
     const v = this.velocity;
@@ -1498,13 +1699,28 @@ export class Soldier {
     // weapon timers (all slots vent; only the active one reloads)
     this.swapT = Math.max(0, this.swapT - dt);
     if (this.slots) for (let i = 0; i < this.slots.length; i++) this.slots[i].tick(dt, i !== this.slot);
+    // spent power weapon: the stashed primary comes back
+    const P0 = this.slots && this.slots[0];
+    if (P0 && P0.def.power && P0.mag + P0.reserve <= 0 && !P0.reloading) {
+      this.slots[0] = this._stash || new WeaponState((this.loadout && this.loadout.primary) || 'carbine');
+      this._stash = null;
+      if (this.slot === 0) this.switchSlot(0, true);
+    }
     const W = this.weapon;
     this.bloom = Math.max(0, this.bloom - (W ? W.def.bloomDecay : 0.1) * dt);
+    this.gadgetCd = Math.max(0, this.gadgetCd - dt);
+    this.rollCd = Math.max(0, this.rollCd - dt);
+    this._landSlow = Math.max(0, this._landSlow - dt);
+    this._ionT = Math.max(0, (this._ionT || 0) - dt);
+    this._slideBuf = Math.max(0, this._slideBuf - dt);
 
     if (this._mantle) {
       if (!alive) { this._mantle = null; this.anim.mantle = -1; }
       else { this._updateMantle(dt); this._animTick(dt); return; }
     }
+    if (this._ladder) { this.aiming = false; this.sprinting = false; this._updateLadder(dt, inp); this._animTick(dt); return; }
+    if (this._zip) { this.aiming = alive && !!inp.aim; this.sprinting = false; this.crouching = false; this._crouchT = damp(this._crouchT, 0, 12, dt); this._updateZip(dt, inp); this._animTick(dt); return; }
+    if (this._grapple) { this.aiming = false; this.sprinting = false; this._updateGrapple(dt, inp); this._animTick(dt); if (!this._grapple && !this._mantle) this._sinceShot += dt; return; }
 
     const H = this.hero;
     const stunned = !!(H && H.stunT > 0);
@@ -1516,8 +1732,8 @@ export class Soldier {
 
     // stance
     const wantCrouch = alive && !!inp.crouch;
-    this.crouching = wantCrouch || !!this._slide;
-    this.sprinting = alive && !!inp.sprint && mz > 0.3 && !this.aiming && !wantCrouch && !this._slide && this._sinceShot > 0.35 && !(H && (H.guard || H.swinging))
+    this.crouching = wantCrouch || !!this._slide || !!this._roll;
+    this.sprinting = alive && !!inp.sprint && mz > 0.3 && !this.aiming && !wantCrouch && !this._slide && !this._roll && this._sinceShot > 0.35 && !(H && (H.guard || H.swinging))
       && !(W && W.reloading && false);
     if (this.sprinting) this.crouching = false;
     this._crouchT = damp(this._crouchT, this.crouching ? 1 : 0, 12, dt);
@@ -1529,6 +1745,8 @@ export class Soldier {
     else if (this.aiming) speed = spec.walkSpeed * (W && W.def.zoomSight && W.def.zoomSight.scoped ? 0.5 : 0.62);
     if (mz < -0.1 && !this.sprinting) speed *= 0.85;
     if (H && H.guard) speed *= 0.5;
+    if (this._landSlow > 0) speed *= 0.62;
+    if (this._ionT > 0) speed *= 0.7;
 
     _fwd.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
@@ -1537,8 +1755,29 @@ export class Soldier {
     const v = this.velocity;
     const hasInput = ml > 0.05;
     const hs0 = Math.hypot(v.x, v.z);
-    // sprint-slide: crouch while sprinting
-    if (alive && inp.slide && !this._slide && this.grounded && !H && hs0 > spec.sprintSpeed * 0.72) {
+    // ladder: push into it (or X) to grab; X at the top of one climbs down
+    if (alive && !H && inp.interact && this.grounded) {
+      const LT = this.ladderTopNear();
+      if (LT && this.grabLadder(LT)) { this.position.set(LT.x + LT.nx * 0.45, LT.y1 - 0.35, LT.z + LT.nz * 0.45); this._animTick(dt); return; }
+    }
+    if (alive && !H && !this._roll && (inp.interact || (mz > 0.3 && hasInput))) {
+      const L = this.ladderNear();
+      if (L) {
+        const wl = Math.hypot(_wish.x, _wish.z) || 1;
+        if (inp.interact || (_wish.x * -L.nx + _wish.z * -L.nz) / wl > 0.55) { this.grabLadder(L); this._animTick(dt); return; }
+      }
+    }
+    // dodge roll (inp.roll edge; inp.rollX / rollZ local direction, default = move input)
+    if (alive && inp.roll && !H) {
+      let rx = inp.rollX, rz = inp.rollZ;
+      if (rx === undefined || rx === null) { rx = mx; rz = mz; }
+      const wx = _fwd.x * rz + _right.x * rx, wz = _fwd.z * rz + _right.z * rx;
+      this.startRoll(wx, wz);
+    }
+    // sprint-slide: crouch while sprinting (also buffered from the air: lands straight into a slide)
+    if (!this.grounded && inp.slide) this._slideBuf = 0.3;
+    if (alive && (inp.slide || this._slideBuf > 0) && !this._slide && !this._roll && this.grounded && !H && hs0 > spec.sprintSpeed * (inp.slide ? 0.72 : 0.6)) {
+      this._slideBuf = 0;
       const sp = Math.max(hs0, spec.sprintSpeed * 1.22);
       this._slide = { t: 0, dx: v.x / hs0, dz: v.z / hs0, speed: sp };
       this.crouching = true; this.sprinting = false; this.anim.slide = true;
@@ -1552,6 +1791,18 @@ export class Soldier {
       v.x = D.vx; v.z = D.vz; v.y = Math.max(0, v.y);
       D.t += dt;
       if (D.t >= D.dur) { v.x *= 0.12; v.z *= 0.12; this._dash = null; this.anim.dash = false; }
+    } else if (this._roll) {
+      const R = this._roll;
+      R.t += dt;
+      const u = Math.min(1, R.t / R.dur);
+      const sp = R.v0 * (1 - 0.45 * u * u);
+      v.x = R.dx * sp; v.z = R.dz * sp;
+      if (u >= 1 || !alive) {
+        this._roll = null;
+        // momentum carry: come out of the roll at run speed (sprint if held)
+        const keep = Math.min(sp, inp.sprint && mz > 0.3 ? spec.sprintSpeed : spec.walkSpeed * 1.1);
+        v.x = R.dx * keep; v.z = R.dz * keep;
+      }
     } else if (this._slide) {
       const S = this._slide;
       S.t += dt;
@@ -1574,10 +1825,18 @@ export class Soldier {
       S.speed = Math.min(S.speed, spec.sprintSpeed * 1.8);
       v.x = S.dx * S.speed; v.z = S.dz * S.speed;
       const maxT = slope > 0.05 ? 1.8 : 1.0;
-      if (S.t >= maxT || S.speed < spec.crouchSpeed + 0.6 || !alive) { this._slide = null; this.anim.slide = false; }
+      if (S.t >= maxT || S.speed < spec.crouchSpeed + 0.6 || !alive) {
+        this._slide = null; this.anim.slide = false;
+        // slide -> sprint transition keeps the speed instead of bleeding down from crouch pace
+        if (inp.sprint && mz > 0.3 && alive) { const k = Math.max(S.speed, spec.sprintSpeed) / Math.max(0.01, S.speed); v.x *= Math.min(k, 1.6); v.z *= Math.min(k, 1.6); }
+      }
     } else {
       let accel;
-      if (this.grounded) accel = hasInput ? 62 : 40;
+      if (this.grounded) {
+        // smoother ramp-up, quicker reversal, gentle stop
+        const into = v.x * _wish.x + v.z * _wish.z;
+        accel = hasInput ? (into < 0 ? MOVE.ACCEL_REVERSE : MOVE.ACCEL) : MOVE.DECEL;
+      }
       else if (this.knocked) accel = hasInput ? 2 : 0.5;
       else accel = hasInput ? 11 : 1.5;
       if (this._slam) accel = 2;
@@ -1603,14 +1862,19 @@ export class Soldier {
       this._mantleProbeT = 0.08;
       const fromAir = !this.grounded && this._coyote <= 0;
       if ((this.grounded || fromAir && v.y < 5) && this._tryMantle(mdx, mdz, fromAir)) { this._animTick(dt); return; }
+    } else if (alive && !H && !this.grounded && this._coyote <= 0 && mz > 0.5 && v.y < 1.5 && !this.knocked && !this._slam && this._mantleProbeT <= 0) {
+      // ledge grab polish: falling or topping a jump while pushing forward into a ledge grabs it without holding Space
+      this._mantleProbeT = 0.1;
+      if (this._tryMantle(mdx, mdz, true)) { this._animTick(dt); return; }
     }
     if (this._jumpBuf > 0 && this._coyote > 0 && !this._slam && !this.knocked) {
       const hs = Math.hypot(v.x, v.z);
-      v.y = spec.jumpSpeed * (this.crouching && !this._slide ? 0.85 : 1);
-      if (hs > spec.walkSpeed) this._airBoost = hs * 1.04;   // sprint/slide-jump momentum carry
+      v.y = spec.jumpSpeed * (this.crouching && !this._slide && !this._roll ? 0.85 : 1);
+      if (hs > spec.walkSpeed) this._airBoost = hs * 1.04;   // sprint/slide/roll-jump momentum carry
       this.grounded = false; this._coyote = 0; this._jumpBuf = 0;
       this.crouching = false;
       if (this._slide) { this._slide = null; this.anim.slide = false; }
+      if (this._roll) this._roll = null;
     } else if (alive && !stunned && (inp.jump || inp.jet) && !this.grounded && this._coyote <= 0) {
       if (hasInput) { const wl = Math.hypot(_wish.x, _wish.z) || 1; this._tryJet(_wish.x / wl, _wish.z / wl); }
       else this._tryJet(_fwd.x, _fwd.z);
@@ -1630,7 +1894,7 @@ export class Soldier {
     const hs = Math.hypot(v.x, v.z);
     if (w && this.grounded && hs > 0.3) {
       const dx = v.x / hs, dz = v.z / hs;
-      const la = r + 0.08;
+      const la = r + 0.08 + Math.min(0.25, hs * dt * 0.6);   // look a little further ahead at speed (smoother stairs)
       let g = this._support(p.x + dx * la, p.z + dz * la, p.y, 0);
       for (const ang of [0.6, -0.6]) {
         const ca = Math.cos(ang), sa = Math.sin(ang);
@@ -1641,6 +1905,7 @@ export class Soldier {
     }
 
     const height = this.crouching ? spec.height - 0.55 : spec.height;
+    const ux = p.x, uz = p.z;
     if (w && w.resolveCollision) w.resolveCollision(p, r, height);
     if (w && w.bounds) {
       const b = w.bounds;
@@ -1648,10 +1913,27 @@ export class Soldier {
       p.z = clamp(p.z, b.minZ + r, b.maxZ - r);
     }
     if (dt > 0) {
+      const pushX = p.x - ux, pushZ = p.z - uz, pl = Math.hypot(pushX, pushZ);
       const ax = (p.x - _prev.x) / dt, az = (p.z - _prev.z) / dt;
-      if (Math.abs(ax - v.x) > 0.01 || Math.abs(az - v.z) > 0.01) {
-        const want = Math.hypot(v.x, v.z), got = Math.hypot(ax, az);
-        if (got < want) { v.x = ax; v.z = az; if (this._slide && got < want * 0.5) { this._slide = null; this.anim.slide = false; } }
+      const want = Math.hypot(v.x, v.z), got = Math.hypot(ax, az);
+      if (pl > 1e-5 && want > 0.05) {
+        // wall slide: keep most of the speed along the wall instead of sticking (glancing hits barely slow you down)
+        const nx = pushX / pl, nz = pushZ / pl, vn = v.x * nx + v.z * nz;
+        if (vn < 0) {
+          let tx = v.x - nx * vn, tz = v.z - nz * vn;
+          const tl = Math.hypot(tx, tz), keep = tl / want;
+          if (tl > 1e-3) {
+            const f = keep > 0.3 ? Math.min(1, keep * 1.3) : keep;
+            tx *= want * f / tl; tz *= want * f / tl;
+          }
+          // inside corners: don't keep pushing into the second wall
+          if (got < Math.hypot(tx, tz) * 0.25) { tx = ax; tz = az; }
+          v.x = tx; v.z = tz;
+          if (this._slide && keep < 0.5) { this._slide = null; this.anim.slide = false; }
+          if (this._roll && keep < 0.35) this._roll = null;
+        }
+      } else if ((Math.abs(ax - v.x) > 0.01 || Math.abs(az - v.z) > 0.01) && got < want) {
+        v.x = ax; v.z = az; if (this._slide && got < want * 0.5) { this._slide = null; this.anim.slide = false; }
       }
     }
 
@@ -1691,10 +1973,11 @@ export class Soldier {
       if (!wasGrounded && alive) {
         const drop = this._apexY - p.y;
         const moving = Math.hypot(v.x, v.z) > 2.2;
+        if (drop > 0.8) this.landKick = Math.max(this.landKick, clamp((drop - 0.8) / 5, 0, 1));
         if (drop > 4.5 && !H) {
-          this.anim.roll = 1; this.anim.rollSeq = (this.anim.rollSeq || 0) + 1;
+          this.anim.roll = 1; this.anim.rollDir = 0; this.anim.rollSeq = (this.anim.rollSeq || 0) + 1;
           if (!moving) { v.x *= 0.3; v.z *= 0.3; }
-        }
+        } else if (drop > 3.2 && !H && !moving) this._landSlow = 0.3;  // heavy flat-footed landing
         this.lastLanding = drop;
         if (drop > 8 && !H) {
           const dmg = (drop - 8) * 9 * (moving ? 0.6 : 1);
@@ -1739,6 +2022,8 @@ export class Soldier {
     a.charge = W && W.charging ? W.charge : 0;
     a.roll = Math.max(0, (a.roll || 0) - dt * 4);
     a.slide = !!this._slide;
+    a.ladder = !!this._ladder; a.zip = !!this._zip; a.grapple = !!this._grapple;
+    this.landKick = Math.max(0, this.landKick - dt * 2.6);
   }
 
   /** Current bolt spread (radians) for this frame's stance (+ bloom). */
@@ -1765,6 +2050,7 @@ export class Soldier {
     this._triggerPrev = !!triggerHeld;
     this.lastCharge = 1;
     if (!W || !this.alive) { if (W) { W.charging = false; W.charge = 0; } return 0; }
+    if (this._roll || this._ladder || this._grapple || this._mantle) { W.charging = false; W.charge = 0; return 0; } // hands busy
     const d = W.def;
     if (reloadReq && this.swapT <= 0) W.startReload();
     if (this.swapT > 0 || W.reloading) { W.charging = false; W.charge = 0; W.burstLeft = 0; return 0; }
@@ -1869,14 +2155,17 @@ export class Soldier {
     if (!this.spec.hero) this._applyLoadout(sanitizeLoadout(this.classKey, this.loadoutPrefs && this.loadoutPrefs[this.classKey]));
     this.spin = 0; this.bloom = 0; this.recoilOut.p = this.recoilOut.y = 0;
     this._slide = null; this._mantle = null; this._apexY = this.position.y;
-    this.grenades = this.spec.grenades ?? 2;
+    this.grenades = this.spec.grenades ?? (THROWABLES[this.throwable] || THROWABLES.thermal).count;
+    this._roll = null; this._ladder = null; this._zip = null; this._grapple = null; this.rollCd = 0; this.gadgetCd = Math.min(this.gadgetCd || 0, 4);
+    this.landKick = 0; this._landSlow = 0; this._slideBuf = 0; this.supp = 0; this._ionT = 0; this._burnT = 0;
     this.jetFuel = 1; this.knocked = false; this.knockT = 0; this._jetCd = 0; this._jetRegenT = 0; this._airBoost = 0;
     this._dash = null; this._slam = null; this.slamLanded = false;
     if (this.spec.hero) this.hero = newHeroState();
     this._crouchT = 0; this._fireCd = 0; this._sinceShot = 99; this._jumpBuf = 0; this._coyote = 0;
     this.lastDamageFrom = null;
     Object.assign(this.anim, { speed: 0, firing: false, aiming: false, dead: false, recoil: 0, flinch: 0, spin: 0, sprint: false, deathDir: 0,
-      jet: 0, tumble: 0, guard: false, dash: false, slam: 0, swing: -1, combo: 0, swap: 0, reload: false, slide: false, mantle: -1, roll: 0, fling: false });
+      jet: 0, tumble: 0, guard: false, dash: false, slam: 0, swing: -1, combo: 0, swap: 0, reload: false, slide: false, mantle: -1, roll: 0, fling: false,
+      ladder: false, zip: false, grapple: false, rollDir: 0 });
     if (this.world && this.world.groundY) {
       const g = this.world.groundY(this.position.x, this.position.z, this.position.y + 1);
       if (Number.isFinite(g)) this.position.y = g;
@@ -1915,7 +2204,9 @@ export class PlayerController {
     this.keys = new Set();
     this._fire = false; this._aim = false;
     this._edges = { jump: false, grenade: false, crouch: false, fire: false, dash: false, slam: false, hero: false, recon: false, orbital: false,
-      slot: -1, slotToggle: false, reload: false, interact: false, slide: false };
+      slot: -1, slotToggle: false, reload: false, interact: false, slide: false, gadget: false, roll: false, rollKey: null };
+    this._lastTap = { code: null, t: -1e9 };
+    this.doubleTapRoll = true;
     this._aimingNow = false;
     this._zoomRatio = 1;
     this._wheelT = 0;
@@ -1970,7 +2261,14 @@ export class PlayerController {
       if (c === 'KeyX') this._edges.interact = true;
       if (c === 'Digit1' || c === 'Numpad1') this._edges.slot = 0;
       if (c === 'Digit2' || c === 'Numpad2') this._edges.slot = 1;
-      if (c === 'KeyV' || c === 'AltLeft' || c === 'AltRight') this.shoulder = -this.shoulder;
+      if (c === 'KeyV') this.shoulder = -this.shoulder;
+      if (c === 'AltLeft' || c === 'AltRight') { this._edges.roll = true; this._edges.rollKey = null; }
+      if (c === 'Digit3' || c === 'Numpad3') this._edges.gadget = true;
+      if (c === 'KeyW' || c === 'KeyA' || c === 'KeyS' || c === 'KeyD') {
+        const t = nowMs();
+        if (this.doubleTapRoll && this._lastTap.code === c && t - this._lastTap.t < 260) { this._edges.roll = true; this._edges.rollKey = c; this._lastTap.t = -1e9; }
+        else { this._lastTap.code = c; this._lastTap.t = t; }
+      }
       if (c === 'Digit4' || c === 'Numpad4') this._edges.recon = true;
       if (c === 'Digit5' || c === 'Numpad5') this._edges.orbital = true;
       // Z or Ctrl = crouch toggle; while sprinting (Shift + W) it is a slide instead (groundmode toggles crouch if no slide started)
@@ -2049,7 +2347,12 @@ export class PlayerController {
       reload: on && E.reload,
       interact: on && E.interact,
       interactHeld: has('KeyX'),
+      gadget: on && E.gadget,
+      roll: on && E.roll,
+      rollX: E.rollKey === 'KeyA' ? -1 : E.rollKey === 'KeyD' ? 1 : E.rollKey ? 0 : null,
+      rollZ: E.rollKey === 'KeyW' ? 1 : E.rollKey === 'KeyS' ? -1 : E.rollKey ? 0 : null,
     };
+    E.gadget = E.roll = false; E.rollKey = null;
     E.jump = E.grenade = E.fire = false;
     E.dash = E.slam = E.hero = E.recon = E.orbital = false;
     E.slot = -1; E.slotToggle = E.reload = E.interact = E.slide = false;
@@ -2116,6 +2419,11 @@ export class PlayerController {
       pitch += Math.sin(t * 1.4 + 1.1) * amp * 0.8;
     }
 
+    // suppression: incoming near-misses shake the aim a little
+    if (!dead && soldier.supp > 0.02) {
+      const sa = 0.006 * soldier.supp * (aiming ? 0.7 : 1), t = this._swayT;
+      yaw += Math.sin(t * 7.3) * sa + Math.sin(t * 13.1) * sa * 0.4; pitch += Math.sin(t * 9.7 + 0.6) * sa * 0.8;
+    }
     _camFwd.set(-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch));
     _camRight.set(Math.cos(yaw), 0, -Math.sin(yaw));
 
@@ -2129,6 +2437,7 @@ export class PlayerController {
     }
     _camShoulder.copy(this._pivot).addScaledVector(_camRight, side);
     if (!dead) _camShoulder.y += (0.08 + (spec.camUp || 0)) * (1 - (scoped ? this.adsT : 0));
+    if (!dead && soldier.landKick > 0) _camShoulder.y -= 0.24 * soldier.landKick * soldier.landKick * (aiming ? 0.4 : 1);   // landing dip
 
     // boom length: shrink instantly on obstruction, recover smoothly
     let allowed = wantDist;
@@ -2255,8 +2564,9 @@ export class RemoteSoldier {
     this.heat = 0; this.overheated = false; this.grenades = 2;
     this.anim = { phase: 0, speed: 0, firing: false, aiming: false, dead: false, recoil: 0, moveDir: 0, spin: 0, flinch: 0, sprint: false, deathDir: 0,
       jet: 0, jetSeq: 0, tumble: 0, guard: false, dash: false, slam: 0, swing: -1, combo: 0, swingId: 0,
-      swap: 0, reload: false, slide: false, mantle: -1, roll: 0, fling: false };
+      swap: 0, reload: false, slide: false, mantle: -1, roll: 0, fling: false, ladder: false, zip: false, grapple: false, rollDir: 0 };
     this.hero = null;
+    this.grappleAnchor = null;
     this.weaponKey = (this.spec.weapon && this.spec.weapon.key) || null;
     this.vehicle = null; this.seat = -1;
     this.jetFuel = 1;
@@ -2288,6 +2598,9 @@ export class RemoteSoldier {
       gd: a.guard ? 1 : 0, ds: a.dash ? 1 : 0, sl: a.slam || 0, si: a.swingId || 0, cb: a.combo || 0,
       w: s.weaponKey || undefined, sd: a.slide ? 1 : 0, mt: a.mantle >= 0 ? 1 : 0, rl: a.reload ? 1 : 0, sw: a.swap > 0 ? 1 : 0,
       ro: a.roll > 0.5 ? 1 : 0, fl: a.fling ? 1 : 0, ch: a.charge ? Math.round(a.charge * 100) / 100 : undefined,
+      rd: a.roll > 0.5 && a.rollDir ? Math.round(a.rollDir * 100) / 100 : undefined,
+      ld: a.ladder ? 1 : undefined, zp: a.zip ? 1 : undefined, gp: a.grapple ? 1 : undefined,
+      gt: a.grapple && s._grapple ? [r3(s._grapple.anchor.x), r3(s._grapple.anchor.y), r3(s._grapple.anchor.z)] : undefined,
     };
   }
 
@@ -2304,8 +2617,10 @@ export class RemoteSoldier {
     if (s.w && WEAPONS[s.w]) this.weaponKey = s.w;
     const an = this.anim;
     an.slide = !!s.sd; an.mantle = s.mt ? 0.5 : -1; an.reload = !!s.rl; an.swap = s.sw ? 1 : 0; an.charge = s.ch || 0;
-    if (s.ro) an.roll = 1;
+    if (s.ro) { an.roll = 1; an.rollDir = s.rd || 0; }
     if (s.fl) an.fling = true;
+    an.ladder = !!s.ld; an.zip = !!s.zp; an.grapple = !!s.gp;
+    this.grappleAnchor = s.gt ? s.gt : null;
     if (s.hp !== undefined) this.hp = s.hp;
     if (s.a !== undefined) {
       const alive = !!s.a;

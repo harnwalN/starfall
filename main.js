@@ -28,7 +28,7 @@ let storedName = null;
 try { storedName = localStorage.getItem('starfall-name'); } catch (_) {}
 const settings = Object.assign({
   mode: 'solo', map: 'space', ship: 'LANCER', difficulty: 'normal', count: 2, gunner: 'PLAYER', killsToWin: 5,
-  assist: 'LOW', mission: 'free', game: 'starfighter', gclass: 'TROOPER', gmatch: 'coop', gmode: 'conquest', gload: {},
+  assist: 'LOW', mission: 'free', game: 'starfighter', gclass: 'TROOPER', gmatch: 'coop', gmode: 'conquest', gload: {}, darena: 'sunspire', drounds: 3,
   name: storedName || 'PILOT-' + Math.floor(100 + Math.random() * 900),
 }, loadSaved() || {});
 if (!SHIPS[settings.ship]) settings.ship = 'LANCER';
@@ -67,7 +67,8 @@ function makeOpts(id, field, list, onPick) {
 
 function refreshMenu() {
   const online = settings.mode === 'online';
-  const ground = settings.game === 'ground';
+  const duel = settings.game === 'duel';
+  const ground = settings.game === 'ground' || duel; // duel: hide the starfighter boxes like ground does
   $('soloBox').classList.toggle('hidden', online);
   $('onlineBox').classList.toggle('hidden', !online);
   $('gunnerBox').classList.toggle('hidden', ground || !(SHIPS[settings.ship] && SHIPS[settings.ship].hasTurret));
@@ -75,16 +76,20 @@ function refreshMenu() {
   for (const id of ['sfShipBox', 'mapBox', 'assistBox', 'countBox', 'ktw', 'sfKeys', 'missionBox']) $(id).classList.toggle('hidden', ground);
   const sev = !ground && !online && settings.mission !== 'free';
   if (sev) $('mapNote').textContent = (settings.mission === 'gauntlet' ? 'ACE GAUNTLET' : 'CAMPAIGN: SEVERANCE') + ' is fought in deep space';
-  for (const id of ['groundBox', 'gmatch', 'groundKeys']) $(id).classList.toggle('hidden', !ground);
-  $('menuSub').textContent = ground ? 'VANGUARD ACCORD vs HOLLOW THRONE — GROUND ASSAULT' : 'VANGUARD ACCORD vs HOLLOW THRONE — STARFIGHTER COMBAT';
-  $('hostHead').innerHTML = ground ? 'HOST A BATTLE <small>you pick co-op or versus</small>' : 'HOST A DUEL <small>you pick the battlefield &amp; kill limit</small>';
-  $('joinHead').textContent = ground ? 'JOIN A BATTLE' : 'JOIN A DUEL';
-  $('start').textContent = ground ? 'DEPLOY' : 'LAUNCH';
+  for (const id of ['groundBox', 'gmatch', 'groundKeys']) $(id).classList.toggle('hidden', !ground || duel);
+  for (const id of ['duelBox', 'duelKeys']) { const el = $(id); if (el) el.classList.toggle('hidden', !duel); }
+  if (duel) { $('countBox').classList.add('hidden'); $('missionBox').classList.add('hidden'); }
+  $('menuSub').textContent = duel ? 'VANGUARD ACCORD vs HOLLOW THRONE — SKYFALL DUEL' : ground ? 'VANGUARD ACCORD vs HOLLOW THRONE — GROUND ASSAULT' : 'VANGUARD ACCORD vs HOLLOW THRONE — STARFIGHTER COMBAT';
+  $('hostHead').innerHTML = duel ? 'HOST A SKYFALL DUEL <small>you pick the arena &amp; rounds to win in the lobby</small>' : ground ? 'HOST A BATTLE <small>you pick co-op or versus</small>' : 'HOST A DUEL <small>you pick the battlefield &amp; kill limit</small>';
+  $('joinHead').textContent = duel ? 'JOIN A SKYFALL DUEL' : ground ? 'JOIN A BATTLE' : 'JOIN A DUEL';
+  $('start').textContent = duel ? 'FIGHT' : ground ? 'DEPLOY' : 'LAUNCH';
 }
 
 function buildModeOpts() {
   const ground = settings.game === 'ground';
-  makeOpts('mode', 'mode', ground
+  makeOpts('mode', 'mode', settings.game === 'duel'
+    ? [['solo', 'SOLO · VS BOT'], ['online', 'ONLINE · 1v1']]
+    : ground
     ? [['solo', 'SOLO · YOU + AI SQUAD'], ['online', 'ONLINE · 2 PLAYERS']]
     : [['solo', 'SOLO · AI WAVES'], ['online', 'ONLINE · HEAD-TO-HEAD']], refreshMenu);
 }
@@ -150,7 +155,11 @@ function buildLoadoutCards() {
 }
 
 function buildMenu() {
-  makeOpts('gameSel', 'game', [['starfighter', 'STARFIGHTER'], ['ground', 'GROUND ASSAULT']], () => { buildModeOpts(); refreshMenu(); });
+  makeOpts('gameSel', 'game', [['starfighter', 'STARFIGHTER'], ['ground', 'GROUND ASSAULT'], ['duel', 'SKYFALL DUEL']], () => { buildModeOpts(); refreshMenu(); });
+  if (!['sunspire', 'halo'].includes(settings.darena)) settings.darena = 'sunspire';
+  if (![3, 5, 7].includes(settings.drounds)) settings.drounds = 3;
+  if ($('darena')) makeOpts('darena', 'darena', [['sunspire', 'SUNSPIRE · SUNSET SPIRE'], ['halo', 'TWIN HALO · DUSK RINGS']]);
+  if ($('drounds')) makeOpts('drounds', 'drounds', [[3, 'FIRST TO 3'], [5, 'FIRST TO 5'], [7, 'FIRST TO 7']]);
   $('gameSel').querySelectorAll('.opt').forEach(o => o.classList.add('big'));
   buildModeOpts();
   if (!GCLASS_ORDER.includes(settings.gclass)) settings.gclass = 'TROOPER';
@@ -208,6 +217,7 @@ function buildMenu() {
   $('start').onclick = () => {
     saveSettings();
     if (settings.game === 'ground') launchGround({ online: false });
+    else if (settings.game === 'duel') launchDuel({ online: false });
     else startGame({ online: false });
   };
   $('hostBtn').onclick = hostGame;
@@ -338,6 +348,7 @@ function makeNet() {
 }
 
 function hostMatchSettings() {
+  if (settings.game === 'duel') return { game: 'duel', arena: settings.darena === 'halo' ? 'halo' : 'sunspire', roundsToWin: [3, 5, 7].includes(settings.drounds) ? settings.drounds : 3, seed: 0 };
   return settings.game === 'ground'
     ? { game: 'ground', mode: settings.gmatch === 'versus' ? 'versus' : 'coop', gmode: settings.gmode === 'siege' ? 'siege' : 'conquest', seed: 7, difficulty: settings.difficulty }
     : { game: 'starfighter', map: MAPS[settings.map] ? settings.map : 'space', seed: (Math.random() * 1e9) | 0, killsToWin: settings.killsToWin };
@@ -428,6 +439,7 @@ function cleanRemoteLobby(p) {
 }
 function cleanSettings(p) {
   p = p || {};
+  if (p.game === 'duel') return { game: 'duel', arena: p.arena === 'halo' ? 'halo' : 'sunspire', roundsToWin: [3, 5, 7].includes(+p.roundsToWin) ? +p.roundsToWin : 3, seed: 0 };
   if (p.game === 'ground') {
     return { game: 'ground', mode: p.mode === 'versus' ? 'versus' : 'coop', gmode: p.gmode === 'siege' ? 'siege' : 'conquest', seed: Number.isFinite(+p.seed) ? +p.seed : 7,
       difficulty: ['easy', 'normal', 'ace'].includes(p.difficulty) ? p.difficulty : 'normal' };
@@ -442,7 +454,8 @@ function canStart() {
 function renderLobby() {
   if (!lobby) return;
   const host = lobby.isHost, s = lobby.settings, ground = s ? s.game === 'ground' : settings.game === 'ground';
-  $('lobbyTitle').textContent = host ? (ground ? 'HOSTING GROUND BATTLE' : 'HOSTING DUEL') : `JOINED ${lobby.code || ''}`;
+  const duel = s ? s.game === 'duel' : settings.game === 'duel';
+  $('lobbyTitle').textContent = host ? (duel ? 'HOSTING SKYFALL DUEL' : ground ? 'HOSTING GROUND BATTLE' : 'HOSTING DUEL') : `JOINED ${lobby.code || ''}`;
   $('lobbyCodeBox').classList.toggle('hidden', !host || !lobby.code);
   if (host && lobby.code) { $('lobbyCode').textContent = lobby.code; $('inviteText').textContent = makeInviteLink(lobby.code); }
   const room = lobby.phase === 'room' || lobby.phase === 'ingame';
@@ -459,7 +472,8 @@ function renderLobby() {
     const r = document.createElement('div'); r.className = 'rd';
     if (!p) { n.textContent = 'waiting…'; el.append(w, n); return; }
     n.textContent = p.name;
-    if (ground) {
+    if (duel) k.textContent = mine ? 'JETPACK PILOT · ' + (host ? 'VANGUARD ACCORD' : 'HOLLOW THRONE') : 'JETPACK PILOT · ' + (host ? 'HOLLOW THRONE' : 'VANGUARD ACCORD');
+    else if (ground) {
       const c = p.cls || 'TROOPER';
       const lo = p.load && WMOD && WMOD.WEAPONS[p.load.p] ? ` · ${WMOD.WEAPONS[p.load.p].short}${WMOD.WEAPONS[p.load.s] ? ' + ' + WMOD.WEAPONS[p.load.s].short : ''}` : '';
       k.textContent = `${c}${lo}`;
@@ -493,7 +507,10 @@ function renderLobby() {
       }
       box.appendChild(r);
     };
-    if (ground) {
+    if (duel) {
+      row('ARENA', 'arena', [['sunspire', 'SUNSPIRE'], ['halo', 'TWIN HALO']]);
+      row('ROUNDS TO WIN', 'roundsToWin', [[3, '3'], [5, '5'], [7, '7']]);
+    } else if (ground) {
       row('MODE', 'gmode', [['conquest', 'CONQUEST'], ['siege', 'SIEGE']]);
       row('TEAMS', 'mode', [['coop', 'CO-OP vs AI'], ['versus', 'VERSUS']]);
       row('DIFFICULTY', 'difficulty', GDIFF);
@@ -503,12 +520,16 @@ function renderLobby() {
     }
   }
   // my ship / class picker
-  $('lbPickHead').textContent = ground ? 'YOUR CLASS & LOADOUT' : 'YOUR STARFIGHTER';
+  $('lbPickHead').textContent = duel ? 'LOADOUT' : ground ? 'YOUR CLASS & LOADOUT' : 'YOUR STARFIGHTER';
   const pick = $('lbPick');
   pick.replaceChildren();
   const optRow = (items) => { const r = document.createElement('div'); r.className = 'row'; r.style.margin = '3px 0'; r.append(...items); pick.appendChild(r); };
   const mkOpt = (text, sel, fn, title) => { const o = document.createElement('div'); o.className = 'opt' + (sel ? ' sel' : ''); o.textContent = text; if (title) o.title = title; o.onclick = () => { fn(); audio.ui && audio.ui(); saveSettings(); sendLobby(); renderLobby(); }; return o; };
-  if (ground) {
+  if (duel) {
+    const d = document.createElement('div'); d.className = 'lb-set';
+    d.textContent = 'Everyone starts each round with the Arc Pistol — grab weapons, armor and power-ups in the arena.';
+    pick.appendChild(d);
+  } else if (ground) {
     optRow(GCLASS_ORDER.map(k => mkOpt(k, settings.gclass === k, () => { settings.gclass = k; })));
     if (WMOD && WMOD.LOADOUTS[settings.gclass]) {
       const L = WMOD.LOADOUTS[settings.gclass];
@@ -582,6 +603,10 @@ function launchMatch() {
   $('lobby').classList.add('hidden');
   chat.setEnabled(true);
   if (net) net.announceHold(25000); // world build + shader warm-up can freeze this tab for seconds
+  if (s.game === 'duel') {
+    launchDuel({ online: true, isHost: lobby.isHost, arena: s.arena, roundsToWin: s.roundsToWin, rivalName: them.name });
+    return;
+  }
   if (s.game === 'ground') {
     launchGround({ online: true, isHost: lobby.isHost, seed: s.seed, versus: s.mode === 'versus', difficulty: s.difficulty, gmode: s.gmode,
       rivalName: them.name, rivalCls: them.cls });
@@ -630,7 +655,7 @@ function lobbyLine(who, text, kind) {
 }
 function lobbySys(text) {
   lobbyLine('', text, 'sys');
-  if ($('lobby').classList.contains('hidden') && (running || groundActive)) chat.toast('', text, 'sys');
+  if ($('lobby').classList.contains('hidden') && (running || groundActive || duelActive)) chat.toast('', text, 'sys');
 }
 function showChat(who, text, kind) {
   lobbyLine(who, text, kind);
@@ -720,7 +745,7 @@ function bootInvite() {
   else joinGame(code);
   return true;
 }
-addEventListener('hashchange', () => { if (!lobby && !running && !groundActive) bootInvite(); });
+addEventListener('hashchange', () => { if (!lobby && !running && !groundActive && !duelActive) bootInvite(); });
 
 // ---------- ground assault (separate game loop in groundmode.js) ----------
 let groundActive = false;
@@ -758,6 +783,45 @@ async function launchGround(opts) {
 function onGroundExit(why, extra, opts) {
   groundActive = false;
   if (why === 'again') { launchGround(Object.assign({}, opts, extra || {})); return; }
+  document.body.style.cursor = '';
+  if (why === 'lobby' && opts.online) { returnToLobby(extra && extra.note); return; }
+  backToMenu();
+}
+
+// ---------- skyfall duel (separate game loop in duel.js) ----------
+let duelActive = false;
+async function launchDuel(opts) {
+  duelActive = true;
+  $('menu').classList.add('hidden');
+  $('lobby').classList.add('hidden');
+  audio.init();
+  try {
+    const mod = await import('./duel.js');
+    await mod.startDuel({
+      container: $('game'),
+      settings: {
+        name: settings.name, rivalName: opts.rivalName, difficulty: settings.difficulty,
+        arena: opts.online ? opts.arena : settings.darena, roundsToWin: opts.online ? opts.roundsToWin : settings.drounds,
+      },
+      net: opts.online ? net : null,
+      isHost: !!opts.isHost,
+      online: !!opts.online,
+      audio,
+      ui: { chat, netGraph },
+      onExit: (why, extra) => onDuelExit(why, extra, opts),
+    });
+  } catch (e) {
+    console.error('duel failed to start', e);
+    duelActive = false;
+    if (opts.online && net && lobby) { returnToLobby('Skyfall Duel failed to start: ' + (e && e.message ? e.message : e)); return; }
+    if (net) { net.dispose(); net = null; }
+    $('menu').classList.remove('hidden');
+    $('onlineErr').textContent = 'Skyfall Duel failed to start: ' + (e && e.message ? e.message : e);
+  }
+}
+function onDuelExit(why, extra, opts) {
+  duelActive = false;
+  if (why === 'again') { launchDuel(opts); return; }
   document.body.style.cursor = '';
   if (why === 'lobby' && opts.online) { returnToLobby(extra && extra.note); return; }
   backToMenu();
@@ -1104,13 +1168,13 @@ function onNetMessage(type, p) {
       if (lobby && !lobby.isHost) { lobby.settings = cleanSettings(p); renderLobby(); }
       return;
     case 'start':
-      if (lobby && !lobby.isHost && lobby.phase === 'room' && !lobby.mismatch && !running && !groundActive) {
+      if (lobby && !lobby.isHost && lobby.phase === 'room' && !lobby.mismatch && !running && !groundActive && !duelActive) {
         lobby.settings = cleanSettings(p && p.settings ? p.settings : lobby.settings);
         launchMatch();
       }
       return;
   }
-  if (groundActive) return; // groundmode.js listens to the net itself
+  if (groundActive || duelActive) return; // groundmode.js / duel.js listen to the net themselves
   if (!running || !online) return;
   switch (type) {
     case 'state':
@@ -1233,13 +1297,13 @@ function onRivalLeft() {
 
 function onDisconnected(reason) {
   recon.hide();
-  if (lobby && !running && !groundActive) {
+  if (lobby && !running && !groundActive && !duelActive) {
     if (!lobbyCancelled) { lobbyError('Connection lost' + (reason ? ': ' + reason : '.')); lobbySys('The connection is gone — LEAVE and host / join again.'); }
     lobby.me.ready = false;
     renderLobby();
     return;
   }
-  if (groundActive) return; // handled inside groundmode.js
+  if (groundActive || duelActive) return; // handled inside groundmode.js / duel.js
   if (!running || !online) return;
   online.disconnected = true;
   chat.setEnabled(false);
@@ -1425,9 +1489,10 @@ netGraph.source = () => {
   const s = net.netStats();
   if (running && online && remote) s.extra = `RIVAL  ${remote.interpMode} · err ${remote.smoother.magnitude.toFixed(2)} m · hits ok ${online.accepted} / rejected ${online.rejected}`;
   else if (groundActive && window.__ground && window.__ground.netExtra) s.extra = window.__ground.netExtra();
+  else if (duelActive && window.__duel && window.__duel.netExtra) s.extra = window.__duel.netExtra();
   return s;
 };
 
 // test hook (headless verification)
 window.__starfall = { get lobby() { return lobby; }, chat, netGraph, recon, icePanel, Net, returnToLobby, sendChat, hostGame, joinGame, get running() { return running; },
-  get mission() { return mission; }, look, launchGround, get groundActive() { return groundActive; }, get player() { return player; }, get combat() { return combat; }, get world() { return world; }, get remote() { return remote; }, get online() { return online; }, get net() { return net; }, settings, startGame };
+  get mission() { return mission; }, look, launchGround, launchDuel, get duelActive() { return duelActive; }, get groundActive() { return groundActive; }, get player() { return player; }, get combat() { return combat; }, get world() { return world; }, get remote() { return remote; }, get online() { return online; }, get net() { return net; }, settings, startGame };

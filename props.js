@@ -6,7 +6,7 @@
 import * as THREE from 'three';
 import { WEAPONS } from './weapons.js';
 
-const HP = { crate: 90, barrel: 30, supply: Infinity };
+const HP = { crate: 90, barrel: 30, supply: Infinity, panel: 120 };
 const BARREL = { r: 6.5, dmg: 130, chain: 0.18 };
 const SUPPLY_CD = 14;
 const PICK_LIFE = 25, PICK_MAX = 16;
@@ -17,7 +17,7 @@ export class Props {
   constructor(world, battle) {
     this.world = world; this.battle = battle;
     this.items = ((world.layout && world.layout.props) || []).map((p) => Object.assign(p, { hp: HP[p.kind] ?? 50, alive: true }));
-    this.byKind = { crate: [], barrel: [], supply: [] };
+    this.byKind = { crate: [], barrel: [], supply: [], panel: [] };
     for (const p of this.items) { p.idx = this.byKind[p.kind].length; this.byKind[p.kind].push(p); }
     this.pending = [];     // chained barrel explosions
     this.pickups = [];
@@ -39,8 +39,10 @@ export class Props {
     this.mBand = mk(new THREE.CylinderGeometry(0.52, 0.52, 0.12, 12, 1, true), new THREE.MeshBasicMaterial({ color: 0xffb347, toneMapped: false }), this.byKind.barrel.length, false);
     this.mSupply = mk(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0x4c5a4a, map: tex.crate || null, roughness: 0.7, metalness: 0.3 }), this.byKind.supply.length);
     this.mSupplyGlow = mk(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x8dffb0, toneMapped: false, transparent: true, opacity: 0.9 }), this.byKind.supply.length, false);
+    // building panels: boarded windows, breakable doors, plywood partitions
+    this.mPanel = mk(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0x8a6440, map: tex.crate || null, roughness: 0.9, metalness: 0.05 }), this.byKind.panel.length);
     for (const p of this.items) this._setMatrix(p);
-    for (const m of [this.mCrate, this.mBarrel, this.mBand, this.mSupply, this.mSupplyGlow]) m.instanceMatrix.needsUpdate = true;
+    for (const m of [this.mCrate, this.mBarrel, this.mBand, this.mSupply, this.mSupplyGlow, this.mPanel]) m.instanceMatrix.needsUpdate = true;
     // pickups: weapon silhouette + ground ring
     this.mPick = mk(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0x3a3d34, roughness: 0.5, metalness: 0.6 }), PICK_MAX, false);
     this.mPickRing = mk(new THREE.RingGeometry(0.55, 0.68, 24).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xffd257, transparent: true, opacity: 0.8, toneMapped: false, side: THREE.DoubleSide, depthWrite: false }), PICK_MAX, false);
@@ -51,7 +53,11 @@ export class Props {
   _setMatrix(p) {
     if (!this.mCrate) return;
     const y = p.y;
-    if (p.kind === 'crate') {
+    if (p.kind === 'panel') {
+      if (!p.alive) { this.mPanel.setMatrixAt(p.idx, ZERO); return; }
+      _q.identity();
+      this.mPanel.setMatrixAt(p.idx, _m.compose(_p.set(p.x, y + p.sy / 2, p.z), _q, _s.set(p.sx, p.sy, p.sz)));
+    } else if (p.kind === 'crate') {
       if (!p.alive) { this.mCrate.setMatrixAt(p.idx, ZERO); return; }
       _e.set(0, (p.id * 1.7) % 0.3, 0); _q.setFromEuler(_e);
       this.mCrate.setMatrixAt(p.idx, _m.compose(_p.set(p.x, y + p.sy / 2, p.z), _q, _s.set(p.sx, p.sy, p.sz)));
@@ -100,7 +106,7 @@ export class Props {
   // ----------------------------------------------------------------------------------------------- damage
   damage(p, dmg, attacker, explosive) {
     if (!p || !p.alive || p.kind === 'supply' || !(dmg > 0)) return;
-    const d = dmg * (p.kind === 'crate' ? (explosive ? 2.2 : 0.6) : 1);
+    const d = dmg * (p.kind === 'crate' || p.kind === 'panel' ? (explosive ? 2.2 : 0.6) : 1);
     if (this.battle.authority) this.applyDamage(p, d, attacker ? attacker.id : null);
     else this.battle._emit('propHit', { id: p.id, dmg: Math.round(d * 10) / 10, att: attacker ? attacker.id : null });
   }
@@ -125,7 +131,7 @@ export class Props {
     p.alive = false; p.hp = 0;
     if (this.world.disableCollider) this.world.disableCollider(p.collider);
     this._setMatrix(p);
-    if (this.mCrate) for (const m of [this.mCrate, this.mBarrel, this.mBand]) m.instanceMatrix.needsUpdate = true;
+    if (this.mCrate) for (const m of [this.mCrate, this.mBarrel, this.mBand, this.mPanel]) m.instanceMatrix.needsUpdate = true;
     const W = this.world;
     const pos = new THREE.Vector3(p.x, p.y + p.sy * 0.5, p.z);
     if (p.kind === 'barrel') {
@@ -133,7 +139,7 @@ export class Props {
       this.battle._emit('explosion', { pos: pos.clone(), big: true, barrel: true });
       if (auth) this.pending.push({ t: BARREL.chain, pos, attId });
     } else if (W._spawnDebris) {
-      try { W._spawnDebris(pos, 14, 7, 0.22, 0x8a7a52, 3); } catch (e) { /* ignore */ }
+      try { W._spawnDebris(pos, 14, 7, 0.22, p.kind === 'panel' ? 0x8a6440 : 0x8a7a52, 3); } catch (e) { /* ignore */ }
       this.battle._emit('propBreak', { pos: pos.clone() });
     }
     if (auth) this.battle._emit('propDestroyed', { id: p.id, att: attId ?? null, kind: p.kind });
@@ -163,7 +169,7 @@ export class Props {
   dropWeapon(s) {
     if (!s || s.classKey === 'HERO' || !s.position) return;
     const key = s.slots ? s.slots[0] && s.slots[0].key : s.weaponKey;
-    if (!key || !WEAPONS[key] || Math.random() > 0.85) return;
+    if (!key || !WEAPONS[key] || WEAPONS[key].power || WEAPONS[key].gadget || Math.random() > 0.85) return;
     if (this.pickups.length >= PICK_MAX) this.pickups.shift();
     this.pickups.push({ id: this._pickSeq++, key, victimId: s.id, pos: new THREE.Vector3(s.position.x, s.position.y, s.position.z), t: PICK_LIFE, spin: Math.random() * 6 });
   }
@@ -211,13 +217,14 @@ export class Props {
       for (const k of this.pickups) {
         k.spin += dt * 1.6;
         const def = WEAPONS[k.key];
-        const len = def.pose === 'pistol' ? 0.35 : def.key === 'rocket' ? 1.1 : def.pose === 'long' ? 1.25 : 0.85;
+        const len = def.pose === 'pistol' ? 0.35 : def.key === 'rocket' ? 1.1 : def.pose === 'long' ? 1.25 : def.power ? 1.2 : 0.85;
         const g = this.world.groundY ? this.world.groundY(k.pos.x, k.pos.z, k.pos.y + 0.6) : k.pos.y;
         _e.set(0.15, k.spin, 0); _q.setFromEuler(_e);
         const fade = Math.min(1, k.t / 3);
         this.mPick.setMatrixAt(n, _m.compose(_p.set(k.pos.x, g + 0.45 + Math.sin(k.spin * 2) * 0.06, k.pos.z), _q, _s.set(0.12 * fade, (def.key === 'rocket' ? 0.18 : 0.14) * fade, len * fade)));
         _q.identity();
-        this.mPickRing.setMatrixAt(n, _m.compose(_p.set(k.pos.x, g + 0.05, k.pos.z), _q, _s.set(fade, 1, fade)));
+        const rk = k.power ? 2.2 + 0.3 * Math.sin(k.spin * 3) : 1;
+        this.mPickRing.setMatrixAt(n, _m.compose(_p.set(k.pos.x, g + 0.05, k.pos.z), _q, _s.set(fade * rk, 1, fade * rk)));
         n++;
       }
       this.mPick.count = n; this.mPickRing.count = n;
@@ -228,6 +235,6 @@ export class Props {
 
   dispose() {
     if (!this.world.scene) return;
-    for (const m of [this.mCrate, this.mBarrel, this.mBand, this.mSupply, this.mSupplyGlow, this.mPick, this.mPickRing]) if (m) this.world.scene.remove(m);
+    for (const m of [this.mCrate, this.mBarrel, this.mBand, this.mSupply, this.mSupplyGlow, this.mPick, this.mPickRing, this.mPanel]) if (m) this.world.scene.remove(m);
   }
 }

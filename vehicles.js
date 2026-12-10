@@ -407,6 +407,7 @@ export class VehicleManager {
   }
   applyDamage(v, d, attId, weapon) {
     if (!v.alive) return;
+    if (weapon === 'Ion Lance') { v.ionT = 3.5; this.battle._emit('vehIon', { id: v.id, pos: v.pos.clone() }); } // shorted out: no drive / no fire
     v.hp = Math.max(0, v.hp - d);
     if (attId != null) v.lastAtt = attId;
     v.lastWeapon = weapon || v.lastWeapon;
@@ -573,6 +574,11 @@ export class VehicleManager {
         } else if (!o) { v.ctl[k].fire = false; v.ctl[k].throttle = 0; v.ctl[k].steer = 0; v.ctl[k].boost = false; }
         if (o && !o.alive) this.exit(o, true);
       }
+      if (v.ionT > 0) {
+        v.ionT -= dt;
+        const wf = this.world.fire;
+        if (wf && Math.random() < dt * 30) wf.emit(v.pos.x + (Math.random() - 0.5) * 2, v.pos.y + 0.8 + Math.random(), v.pos.z + (Math.random() - 0.5) * 2, 0, 1.5, 0, 0.25, 0.25, 0.05, 0.4, 0.8, 1.4, 0.2, 0.5, 1, 0.9, 1, 0);
+      }
       const sim = this.simHere(v);
       if (!v.def.stationary) {
         if (sim) this._physics(v, dt, v.ctl[0]);
@@ -661,7 +667,7 @@ export class VehicleManager {
   }
 
   _tryFire(v, k, W, ws) {
-    if (ws.overheated || ws.cd > 0) return;
+    if (ws.overheated || ws.cd > 0 || v.ionT > 0) return;
     let n = 0;
     while (ws.cd <= 0 && n < 2 && !ws.overheated) {
       n++;
@@ -724,7 +730,7 @@ export class VehicleManager {
     const D = v.def, w = this.world;
     const fx = -Math.sin(v.yaw), fz = -Math.cos(v.yaw), rx = Math.cos(v.yaw), rz = -Math.sin(v.yaw);
     const hasDriver = !!v.seats[0].occ;
-    const thr = hasDriver ? clamp(c.throttle, -1, 1) : 0;
+    const thr = hasDriver && !(v.ionT > 0) ? clamp(c.throttle, -1, 1) : 0;
     let sp = v.vel.x * fx + v.vel.z * fz;
     let lat = v.vel.x * rx + v.vel.z * rz;
     // boost (skimmer)

@@ -89,6 +89,43 @@ export const WEAPONS = {
     recoil: { up: 0.0035, side: 0.0035, kick: 0.55, recover: 0.05 }, sight: 'holo', pose: 'rifle', muzzle: [0.13, -0.08, -0.62],
     desc: 'Very fast, short range. Keep moving.',
   },
+  // ---------------- v3 primaries (fill gaps without power creep) ----------------
+  plasma: {
+    key: 'plasma', name: 'Ember PX-4 Plasma Projector', short: 'PLASMA', icon: 'plasma', sound: 'plasma', type: 'auto', ammo: 'heat',
+    damage: 11, headMul: 1.25, rate: 12, spread: 0.05, aimSpread: 0.03, boltSpeed: 160, range: 26, falloff: [10, 26, 0.5], boltSize: 1.5,
+    burn: { dps: 22, dur: 1.5 }, heatPerShot: 0.055, coolRate: 0.42, bloom: 0.002, bloomMax: 0.02, bloomDecay: 0.1, plasma: true,
+    recoil: { up: 0.002, side: 0.003, kick: 0.45, recover: 0.05 }, sight: 'iron', pose: 'rifle', muzzle: [0.13, -0.08, -0.8],
+    desc: 'Short-range plasma stream. Globs set targets burning (22 dps for 1.5 s). Useless past 26 m.',
+  },
+  pulse: {
+    key: 'pulse', name: 'Drover PL-9 Pulse LMG', short: 'PULSE LMG', icon: 'lmg', sound: 'pulse', type: 'auto', ammo: 'mag',
+    damage: 14, headMul: 1.4, rate: 9, spread: 0.04, aimSpread: 0.012, boltSpeed: 280, range: 150, falloff: [35, 100, 0.6],
+    mag: 60, reserve: 240, reload: 3.2, bloom: 0.002, bloomMax: 0.022, bloomDecay: 0.08,
+    recoil: { up: 0.0035, side: 0.003, kick: 0.6, recover: 0.05 }, sight: 'holo', pose: 'heavy', muzzle: [0.17, -0.29, -0.92],
+    desc: 'No spin-up: steady pulses from a 60-cell drum. Long reload.',
+  },
+  rail: {
+    key: 'rail', name: 'Kestrel MR-2 Mag-Rail Carbine', short: 'MAG-RAIL', icon: 'rail', sound: 'rail', type: 'semi', ammo: 'mag',
+    damage: 38, headMul: 1.75, rate: 2.8, spread: 0.03, aimSpread: 0.0012, boltSpeed: 1100, range: 220, falloff: [60, 150, 0.75], tracer: true,
+    mag: 10, reserve: 60, reload: 2.0, bloom: 0.005, bloomMax: 0.018, bloomDecay: 0.07,
+    recoil: { up: 0.014, side: 0.003, kick: 1.0, recover: 0.08 }, sight: 'x2', pose: 'long', muzzle: [0.13, -0.08, -1.0],
+    desc: 'Magnetically launched slugs: near-instant at mid range, 2x optic, 10-cell magazine.',
+  },
+  // ---------------- gadget / event weapons (not in loadouts) ----------------
+  ion: {
+    key: 'ion', name: 'Ion Lance', short: 'ION LANCE', icon: 'ion', sound: 'ion', type: 'semi', ammo: 'mag', gadget: true,
+    damage: 30, headMul: 1, rate: 1, spread: 0.004, aimSpread: 0.002, boltSpeed: 95, range: 170, falloff: [400, 500, 1], boltSize: 2.4,
+    splash: { r: 4, dmg: 30 }, vehMul: 2.2, ion: 3.5, mag: 1, reserve: 0, reload: 1, bloom: 0, bloomMax: 0, bloomDecay: 1,
+    recoil: { up: 0.03, side: 0.004, kick: 1.3, recover: 0.1 }, sight: 'iron', pose: 'heavy', muzzle: [0.17, -0.29, -0.92],
+    desc: 'Heavy gadget: an ion bolt that shorts out vehicles (3.5 s, no drive / no fire) and jams jets.',
+  },
+  arclance: {
+    key: 'arclance', name: 'Tempest Arc Lance', short: 'ARC LANCE', icon: 'arc', sound: 'arclance', type: 'semi', ammo: 'mag', power: true,
+    damage: 85, headMul: 1.2, rate: 1.4, spread: 0.02, aimSpread: 0.002, boltSpeed: 420, range: 220, falloff: [400, 500, 1], boltSize: 2.0,
+    splash: { r: 3, dmg: 60 }, vehMul: 2.5, mag: 6, reserve: 0, reload: 1, bloom: 0, bloomMax: 0, bloomDecay: 1,
+    recoil: { up: 0.04, side: 0.006, kick: 1.4, recover: 0.1 }, sight: 'x2', pose: 'rifle', muzzle: [0.13, -0.08, -0.96],
+    desc: 'Supply-drop power weapon: six arcing charges that blast anything near the impact.',
+  },
   // ---------------- sidearms ----------------
   pistol: {
     key: 'pistol', name: 'Warden HP-9 Heavy Pistol', short: 'HEAVY PISTOL', icon: 'pistol', sound: 'pistol', type: 'semi', ammo: 'mag', sidearm: true,
@@ -108,14 +145,31 @@ export const WEAPONS = {
 for (const k in WEAPONS) WEAPONS[k].zoomSight = SIGHTS[WEAPONS[k].sight];
 
 export const LOADOUTS = {
-  TROOPER: { primaries: ['carbine', 'burst', 'scatter'], sidearms: ['pistol', 'autopistol'], botWeights: [0.5, 0.3, 0.2] },
-  HEAVY: { primaries: ['rotary', 'charge', 'rocket'], sidearms: ['autopistol', 'pistol'], botWeights: [0.55, 0.2, 0.25] },
-  SCOUT: { primaries: ['dmr', 'sniper', 'smg'], sidearms: ['pistol', 'autopistol'], botWeights: [0.45, 0.35, 0.2] },
+  TROOPER: { primaries: ['carbine', 'burst', 'scatter', 'plasma'], sidearms: ['pistol', 'autopistol'], botWeights: [0.4, 0.25, 0.17, 0.18] },
+  HEAVY: { primaries: ['rotary', 'pulse', 'charge', 'rocket'], sidearms: ['autopistol', 'pistol'], botWeights: [0.35, 0.25, 0.17, 0.23] },
+  SCOUT: { primaries: ['dmr', 'rail', 'sniper', 'smg'], sidearms: ['pistol', 'autopistol'], botWeights: [0.3, 0.25, 0.27, 0.18] },
 };
+
+/** Throwables (G): pick one type per loadout. */
+export const THROWABLES = {
+  thermal: { key: 'thermal', name: 'THERMAL GRENADE', short: 'GRENADE', count: 2, desc: 'Bouncing 2.5 s fuse, 7 m blast.' },
+  mine: { key: 'mine', name: 'ARC TRIPMINE', short: 'TRIPMINE', count: 2, r: 4.5, dmg: 110, trig: 2.6, arm: 1.2, life: 90,
+    desc: 'Sticks where it lands, arms in 1.2 s, fires when an enemy crosses its 2.6 m laser. Max 2 active.' },
+};
+/** Class gadgets (key 3), each on a cooldown. */
+export const GADGETS = {
+  barrier: { key: 'barrier', name: 'BULWARK BARRIER', short: 'BARRIER', cd: 26, dur: 12, hp: 420, w: 3.2, h: 2.1,
+    desc: 'Deploys a hard-light wall in front of you that stops bolts both ways (12 s or 420 damage).' },
+  ion: { key: 'ion', name: 'ION LANCE', short: 'ION', cd: 18, weapon: 'ion',
+    desc: 'Fires one slow ion bolt: shorts out vehicles for 3.5 s and jams enemy jump-jets.' },
+  grapple: { key: 'grapple', name: 'TETHER GRAPPLE', short: 'GRAPPLE', cd: 8, range: 32, speed: 19,
+    desc: 'Shoots a tether up to 32 m and reels you to it — onto roofs, ledges and balconies.' },
+};
+export const CLASS_GADGET = { TROOPER: 'barrier', HEAVY: 'ion', SCOUT: 'grapple' };
 
 export function defaultLoadout(classKey) {
   const L = LOADOUTS[classKey] || LOADOUTS.TROOPER;
-  return { primary: L.primaries[0], sidearm: L.sidearms[0] };
+  return { primary: L.primaries[0], sidearm: L.sidearms[0], throwable: 'thermal' };
 }
 /** Validated loadout for a class (falls back to defaults for unknown keys). */
 export function sanitizeLoadout(classKey, lo) {
@@ -124,13 +178,49 @@ export function sanitizeLoadout(classKey, lo) {
   return {
     primary: lo && L.primaries.includes(lo.primary) ? lo.primary : d.primary,
     sidearm: lo && L.sidearms.includes(lo.sidearm) ? lo.sidearm : d.sidearm,
+    throwable: lo && THROWABLES[lo.throwable] ? lo.throwable : d.throwable,
   };
 }
 export function botLoadout(classKey, rnd = Math.random) {
   const L = LOADOUTS[classKey] || LOADOUTS.TROOPER;
   let r = rnd(), i = 0;
   for (; i < L.primaries.length - 1; i++) { r -= L.botWeights[i]; if (r < 0) break; }
-  return { primary: L.primaries[i], sidearm: L.sidearms[rnd() < 0.7 ? 0 : 1] };
+  return { primary: L.primaries[i], sidearm: L.sidearms[rnd() < 0.7 ? 0 : 1], throwable: rnd() < 0.3 ? 'mine' : 'thermal' };
+}
+
+/**
+ * Body-shot time-to-kill estimate (s) with perfect aim: shots from falloff-scaled damage (pellet weapons: expected pellets on a
+ * 0.45 m torso), fire cadence (auto / burst / charge / spin-up), magazine reloads, burn DOT and bolt flight time.
+ * Infinity beyond the weapon's range. Used by the balance table in the headless tests.
+ */
+export function ttkEstimate(def, hp, dist, opts = {}) {
+  if (!def || dist > (def.range || 160)) return Infinity;
+  const head = !!opts.head;
+  let dmg = def.damage * falloffMul(def, dist) * (head ? (def.headMul || 1) : 1);
+  if (def.splash) dmg += def.splash.dmg;
+  if (def.pellets) {
+    const sp = Math.max(1e-3, def.aimPelletSpread || def.pelletSpread || 0.06);
+    const frac = Math.min(1, (0.45 / (Math.max(dist, 0.5) * sp)) ** 2);
+    dmg = def.damage * falloffMul(def, dist) * def.pellets * frac;
+  }
+  if (!(dmg > 0)) return Infinity;
+  const burnDps = def.burn ? def.burn.dps : 0;
+  const shotT = (i) => { // time of shot i (0-based) since the first trigger pull
+    if (def.type === 'burst') { const B = def.burst || 3, gap = def.burstGap || 0.07; const cyc = (B - 1) * gap + 1 / def.rate; return Math.floor(i / B) * cyc + (i % B) * gap; }
+    if (def.type === 'charge') return (i + 1) * (def.chargeTime || 1) + i / def.rate;
+    let t = i / def.rate;
+    if (def.type === 'spin' && !opts.spun) t += def.spinUp || 0;
+    return t;
+  };
+  let n = 0, t = 0;
+  for (; n < 400; n++) {
+    t = shotT(n);
+    if (def.mag && n >= def.mag) t += Math.floor(n / def.mag) * (def.reload || 2);
+    const dealt = (n + 1) * dmg + burnDps * Math.max(0, t - shotT(0));
+    if (dealt >= hp - 1e-6) break;
+  }
+  if (n >= 400) return Infinity;
+  return t + dist / (def.boltSpeed || 300);
 }
 
 /** Damage multiplier at a given bolt travel distance. */
@@ -222,6 +312,9 @@ export function weaponIcon(name) {
   for (const k in WEAPONS) if (WEAPONS[k].name === name) return WEAPONS[k].icon;
   const n = String(name).toLowerCase();
   if (n.includes('grenade')) return 'grenade';
+  if (n.includes('mine')) return 'mine';
+  if (n.includes('artillery') || n.includes('barrage')) return 'orbital';
+  if (n.includes('burn')) return 'plasma';
   if (n.includes('blade') || n.includes('dash') || n.includes('slam')) return 'blade';
   if (n.includes('orbital')) return 'orbital';
   if (n.includes('cannon')) return 'cannon';
