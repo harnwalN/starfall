@@ -5,7 +5,7 @@ import { SpaceWorld } from './spaceworld.js';
 import { Combat } from './combat.js';
 import { Net, RemoteShip } from './net.js';
 import { NetGraph, ChatBox, ReconnectBanner, IceSettingsPanel } from './netui.js';
-import { makeInviteLink, parseInvite, sanitizeChat, sanitizeName, validateHit, PoseHistory } from './netsync.js';
+import { makeInviteLink, parseInvite, sanitizeChat, sanitizeName, validateHit, PoseHistory, balanceTeams } from './netsync.js';
 import { HUD } from './hud.js';
 import { Audio } from './audio.js';
 import { Turret } from './turret.js';
@@ -28,7 +28,7 @@ let storedName = null;
 try { storedName = localStorage.getItem('starfall-name'); } catch (_) {}
 const settings = Object.assign({
   mode: 'solo', map: 'space', ship: 'LANCER', difficulty: 'normal', count: 2, gunner: 'PLAYER', killsToWin: 5,
-  assist: 'LOW', mission: 'free', game: 'starfighter', gclass: 'TROOPER', gmatch: 'coop', gmode: 'conquest', gload: {}, darena: 'sunspire', drounds: 3,
+  assist: 'LOW', mission: 'free', game: 'starfighter', gclass: 'TROOPER', gmatch: 'coop', gmode: 'conquest', gload: {}, darena: 'sunspire', drounds: 3, dmode: 'duel', dfrags: 10,
   name: storedName || 'PILOT-' + Math.floor(100 + Math.random() * 900),
 }, loadSaved() || {});
 if (!SHIPS[settings.ship]) settings.ship = 'LANCER';
@@ -80,15 +80,15 @@ function refreshMenu() {
   for (const id of ['duelBox', 'duelKeys']) { const el = $(id); if (el) el.classList.toggle('hidden', !duel); }
   if (duel) { $('countBox').classList.add('hidden'); $('missionBox').classList.add('hidden'); }
   $('menuSub').textContent = duel ? 'VANGUARD ACCORD vs HOLLOW THRONE — SKYFALL DUEL' : ground ? 'VANGUARD ACCORD vs HOLLOW THRONE — GROUND ASSAULT' : 'VANGUARD ACCORD vs HOLLOW THRONE — STARFIGHTER COMBAT';
-  $('hostHead').innerHTML = duel ? 'HOST A SKYFALL DUEL <small>you pick the arena &amp; rounds to win in the lobby</small>' : ground ? 'HOST A BATTLE <small>you pick co-op or versus</small>' : 'HOST A DUEL <small>you pick the battlefield &amp; kill limit</small>';
-  $('joinHead').textContent = duel ? 'JOIN A SKYFALL DUEL' : ground ? 'JOIN A BATTLE' : 'JOIN A DUEL';
+  $('hostHead').innerHTML = duel ? 'HOST A SKYFALL ROOM <small>up to 4 pilots — 1v1 rounds, brawl or 2v2: pick the mode in the lobby</small>' : ground ? 'HOST A BATTLE <small>you pick co-op or versus</small>' : 'HOST A DUEL <small>you pick the battlefield &amp; kill limit</small>';
+  $('joinHead').textContent = duel ? 'JOIN A SKYFALL ROOM' : ground ? 'JOIN A BATTLE' : 'JOIN A DUEL';
   $('start').textContent = duel ? 'FIGHT' : ground ? 'DEPLOY' : 'LAUNCH';
 }
 
 function buildModeOpts() {
   const ground = settings.game === 'ground';
   makeOpts('mode', 'mode', settings.game === 'duel'
-    ? [['solo', 'SOLO · VS BOT'], ['online', 'ONLINE · 1v1']]
+    ? [['solo', 'SOLO · VS BOT'], ['online', 'ONLINE · 2–4 PILOTS']]
     : ground
     ? [['solo', 'SOLO · YOU + AI SQUAD'], ['online', 'ONLINE · 2 PLAYERS']]
     : [['solo', 'SOLO · AI WAVES'], ['online', 'ONLINE · HEAD-TO-HEAD']], refreshMenu);
@@ -279,14 +279,34 @@ const recon = new ReconnectBanner();
 const icePanel = new IceSettingsPanel({ onSaved: () => refreshIceLabel() });
 function refreshIceLabel() { const el = $('iceLabel'); if (el) el.textContent = Net.iceLabel(); }
 
+// room size per game (host + guests). Skyfall Duel rooms hold 4 (1v1 rounds / brawl / 2v2); the starfighter and
+// ground modes are still head-to-head / 2-player co-op online.
+const MAX_PLAYERS = { duel: 4, ground: 2, starfighter: 2 };
+const DMODES = [['duel', '1v1 ROUNDS'], ['brawl', 'BRAWL · FREE-FOR-ALL'], ['team', '2v2 TEAM ROUNDS']];
+const FORCE_START_S = 10;
+
 let net = null, lobbyCancelled = false;
-// lobby = { isHost, code, settings (host's match settings), me:{ready}, them:{name,ship,cls,load,ready,inLobby}|null,
-//           phase:'connecting'|'room'|'ingame', mismatch, failed }
+// lobby = { isHost, code, settings (host's match settings), me:{ready, team}, players: Map(id -> {name,ship,cls,load,ready,inLobby,team}),
+//           phase:'connecting'|'room'|'ingame', mismatch, failed, forceSince, matchRoster }
 let lobby = null;
 let lobbyTimer = null;
 const GDIFF = [['easy', 'ROOKIE'], ['normal', 'VETERAN'], ['ace', 'ACE']];
+const idNum = (id) => { const n = parseInt(String(id).slice(1), 10); return Number.isFinite(n) ? n : 99; };
 
-function newLobby(isHost) { return { isHost, code: null, settings: null, me: { ready: false }, them: null, phase: 'connecting', mismatch: null, failed: false, chatLog: [] }; }
+function newLobby(isHost) { return { isHost, code: null, settings: null, me: { ready: false, team: 'auto' }, players: new Map(), phase: 'connecting', mismatch: null, failed: false, chatLog: [], forceSince: 0 }; }
+/** The other player (2-player modes): lowest-id entry. */
+function lobbyThem() {
+  if (!lobby || !lobby.players.size) return null;
+  const id = [...lobby.players.keys()].sort((a, b) => idNum(a) - idNum(b))[0];
+  return lobby.players.get(id);
+}
+function playerName(id) {
+  if (net && id === net.myId) return sanitizeName(settings.name);
+  const p = lobby && lobby.players.get(id);
+  if (p) return p.name;
+  const r = net && net.players().find((x) => x.id === id);
+  return r ? r.name : 'PILOT';
+}
 
 function showLobby() {
   $('menu').classList.add('hidden');
@@ -296,7 +316,7 @@ function showLobby() {
   $('lobbyErrHelp').classList.add('hidden');
   chat.setEnabled(false);
   clearInterval(lobbyTimer);
-  lobbyTimer = setInterval(() => { if (!$('lobby').classList.contains('hidden')) renderLobbyNet(); }, 500);
+  lobbyTimer = setInterval(() => { if (!$('lobby').classList.contains('hidden')) { renderLobbyNet(); if (lobby && lobby.isHost && lobby.phase === 'room') renderStartState(); } }, 500);
   renderLobby();
 }
 function lobbyStatus(t, pulse = true) { $('lobbyStatus').textContent = t; $('lobbyStatus').classList.toggle('pulse', !!pulse && !!t); }
@@ -334,21 +354,27 @@ async function copyText(text, btn, label, selEl) {
 function copyCode() { copyText($('lobbyCode').textContent, $('copyBtn'), 'COPY CODE', $('lobbyCode')); }
 function copyInvite() { if (lobby && lobby.code) copyText(makeInviteLink(lobby.code), $('inviteBtn'), 'COPY INVITE LINK', $('inviteText')); }
 
-function makeNet() {
-  const n = new Net({ hello: { name: settings.name, ship: settings.ship, cls: settings.gclass } });
-  n.addEventListener('message', (e) => { if (n === net) onNetMessage(e.detail.type, e.detail.payload); });
+function makeNet(maxPlayers) {
+  const n = new Net({ hello: { name: settings.name, ship: settings.ship, cls: settings.gclass }, maxPlayers });
+  n.addEventListener('message', (e) => { if (n === net) onNetMessage(e.detail.type, e.detail.payload, e.detail.from); });
   n.addEventListener('disconnected', (e) => { if (n === net) onDisconnected(e.detail && e.detail.reason); });
   n.addEventListener('reconnecting', (e) => { if (n === net) onReconnecting(e.detail); });
   n.addEventListener('reconnected', () => { if (n === net) onReconnected(); });
   n.addEventListener('version', (e) => { if (n === net) onVersionMismatch(e.detail); });
   n.addEventListener('path', () => { if (n === net) renderLobbyNet(); });
+  n.addEventListener('roster', (e) => { if (n === net) onRoster(e.detail.players); });
+  n.addEventListener('peerjoin', (e) => { if (n === net && lobby && lobby.isHost && lobby.settings) net.send('settings', lobby.settings, e.detail.id); });
+  n.addEventListener('peerdrop', (e) => { if (n === net && lobby && !n.legacy) lobbySys(`${e.detail.name} lost connection — holding the slot for 20 s…`); });
+  n.addEventListener('peerreconnected', (e) => { if (n === net && lobby && !n.legacy) { lobbySys(`${e.detail.name} reconnected.`); if (lobby.settings) net.send('settings', lobby.settings, e.detail.id); sendLobby(); } });
+  n.addEventListener('peerleft', (e) => { if (n === net && lobby && e.detail.kicked) lobbySys(`${e.detail.name} was removed from the room.`); });
   n.addEventListener('icewarning', (e) => { if (n === net) lobbySys('TURN settings failed (' + e.detail.message + ') — trying without a relay.'); });
   n.addEventListener('error', (e) => console.warn('net error', e.detail && e.detail.message));
   return n;
 }
 
 function hostMatchSettings() {
-  if (settings.game === 'duel') return { game: 'duel', arena: settings.darena === 'halo' ? 'halo' : 'sunspire', roundsToWin: [3, 5, 7].includes(settings.drounds) ? settings.drounds : 3, seed: 0 };
+  if (settings.game === 'duel') return { game: 'duel', arena: settings.darena === 'halo' ? 'halo' : 'sunspire', roundsToWin: [3, 5, 7].includes(settings.drounds) ? settings.drounds : 3,
+    dmode: ['duel', 'brawl', 'team'].includes(settings.dmode) ? settings.dmode : 'duel', frags: [5, 10, 15].includes(settings.dfrags) ? settings.dfrags : 10, seed: 0 };
   return settings.game === 'ground'
     ? { game: 'ground', mode: settings.gmatch === 'versus' ? 'versus' : 'coop', gmode: settings.gmode === 'siege' ? 'siege' : 'conquest', seed: 7, difficulty: settings.difficulty }
     : { game: 'starfighter', map: MAPS[settings.map] ? settings.map : 'space', seed: (Math.random() * 1e9) | 0, killsToWin: settings.killsToWin };
@@ -364,8 +390,7 @@ async function hostGame() {
     lobby.code = Net.makeCode();
     showLobby();
     lobbyStatus('Contacting matchmaking server…');
-    net = makeNet();
-    net.addEventListener('hosting', () => { if (lobby && lobby.phase === 'connecting') lobbyStatus('Waiting for your friend — share the code or the invite link'); });
+    net = makeNet(MAX_PLAYERS[lobby.settings.game] || 2);
     try {
       await net.host(lobby.code);
       if (lobbyCancelled) return;
@@ -397,7 +422,7 @@ async function joinGame(codeArg) {
   lobby.code = code;
   showLobby();
   lobbyStatus(`Joining ${code}…`);
-  net = makeNet();
+  net = makeNet(2);
   try {
     await net.join(code);
     if (lobbyCancelled) return;
@@ -413,18 +438,46 @@ async function joinGame(codeArg) {
 
 function onLobbyConnected() {
   lobby.phase = 'room';
-  lobbyStatus('', false);
+  lobbyStatus(lobby.isHost ? 'Room open — share the code or the invite link' : '', lobby.isHost);
   if (lobby.isHost) net.send('settings', lobby.settings);
   sendLobby();
-  lobbySys(lobby.isHost ? 'Your friend connected.' : `Connected to ${lobby.code}.`);
+  lobbySys(lobby.isHost ? `Room ${lobby.code} open — up to ${net.maxPlayers} players.` : `Connected to ${lobby.code}.`);
+  onRoster(net.players());
   renderLobby();
   audio.ui && audio.ui();
+}
+
+/** Roster from the net layer (who is in the room): add / drop lobby entries, greet newcomers. */
+function onRoster(list) {
+  if (!lobby || !net) return;
+  const ids = new Set();
+  let joined = false;
+  for (const r of list || []) {
+    if (r.id === net.myId) continue;
+    ids.add(r.id);
+    let p = lobby.players.get(r.id);
+    if (!p) {
+      p = cleanRemoteLobby({ name: r.name, ready: false, inLobby: true });
+      lobby.players.set(r.id, p);
+      if (lobby.phase !== 'connecting') lobbySys(`${p.name} joined.`);
+      joined = true;
+    }
+    p.st = r.st; p.ping = r.ping; p.path = r.path;
+  }
+  for (const id of [...lobby.players.keys()]) {
+    if (ids.has(id)) continue;
+    const p = lobby.players.get(id);
+    lobby.players.delete(id);
+    lobbySys(`${p.name} left.`);
+  }
+  if (joined) sendLobby();
+  if (lobby.phase === 'room') renderLobby(); else renderLobbyNet();
 }
 
 function myLobbyState() {
   const load = settings.gload && settings.gload[settings.gclass];
   return { name: settings.name, ship: settings.ship, cls: settings.gclass, load: load ? { p: load.primary, s: load.sidearm } : null,
-    ready: !!(lobby && lobby.me.ready), inLobby: !!lobby && lobby.phase !== 'ingame' };
+    ready: !!(lobby && lobby.me.ready), inLobby: !!lobby && lobby.phase !== 'ingame', team: lobby ? lobby.me.team : 'auto' };
 }
 function sendLobby() { if (net && lobby) net.send('lobby', myLobbyState()); }
 
@@ -434,12 +487,13 @@ function cleanRemoteLobby(p) {
     name: sanitizeName(p.name, 'RIVAL'), ship: SHIPS[p.ship] ? p.ship : 'TALON',
     cls: GCLASS_ORDER.includes(p.cls) ? p.cls : 'TROOPER',
     load: p.load && typeof p.load === 'object' ? { p: String(p.load.p || '').slice(0, 20), s: String(p.load.s || '').slice(0, 20) } : null,
-    ready: !!p.ready, inLobby: p.inLobby !== false,
+    ready: !!p.ready, inLobby: p.inLobby !== false, team: p.team === 'blue' || p.team === 'red' ? p.team : 'auto',
   };
 }
 function cleanSettings(p) {
   p = p || {};
-  if (p.game === 'duel') return { game: 'duel', arena: p.arena === 'halo' ? 'halo' : 'sunspire', roundsToWin: [3, 5, 7].includes(+p.roundsToWin) ? +p.roundsToWin : 3, seed: 0 };
+  if (p.game === 'duel') return { game: 'duel', arena: p.arena === 'halo' ? 'halo' : 'sunspire', roundsToWin: [3, 5, 7].includes(+p.roundsToWin) ? +p.roundsToWin : 3,
+    dmode: ['duel', 'brawl', 'team'].includes(p.dmode) ? p.dmode : 'duel', frags: [5, 10, 15].includes(+p.frags) ? +p.frags : 10, seed: 0 };
   if (p.game === 'ground') {
     return { game: 'ground', mode: p.mode === 'versus' ? 'versus' : 'coop', gmode: p.gmode === 'siege' ? 'siege' : 'conquest', seed: Number.isFinite(+p.seed) ? +p.seed : 7,
       difficulty: ['easy', 'normal', 'ace'].includes(p.difficulty) ? p.difficulty : 'normal' };
@@ -447,8 +501,75 @@ function cleanSettings(p) {
   return { game: 'starfighter', map: MAPS[p.map] ? p.map : 'space', seed: Number.isFinite(+p.seed) ? +p.seed | 0 : 1337, killsToWin: [5, 10, 15].includes(+p.killsToWin) ? +p.killsToWin : 5 };
 }
 
-function canStart() {
-  return !!(lobby && lobby.isHost && lobby.phase === 'room' && net && net.connected && lobby.me.ready && lobby.them && lobby.them.ready && lobby.them.inLobby && !lobby.mismatch);
+/** Match roster from the host's 'start': [{id, name, team}] (null = legacy 2-player start). */
+function cleanRoster(r) {
+  if (!Array.isArray(r)) return null;
+  const out = [];
+  for (const x of r.slice(0, 16)) {
+    if (!x || typeof x.id !== 'string' || !/^p\d{1,2}$/.test(x.id)) continue;
+    out.push({ id: x.id, name: sanitizeName(x.name, x.id.toUpperCase()), team: x.team === 'blue' || x.team === 'red' ? x.team : null, spec: !!x.spec });
+  }
+  return out.length ? out : null;
+}
+
+/** Everyone in the room as lobby rows (me included), id order. */
+function lobbyMembers() {
+  const myId = (net && net.myId) || (lobby && lobby.isHost ? 'p0' : 'p?');
+  const out = [{ id: myId, me: true, ...myLobbyState(), name: sanitizeName(settings.name), st: 'open' }];
+  if (lobby) for (const [id, p] of lobby.players) out.push({ id, me: false, ...p });
+  return out.sort((a, b) => idNum(a.id) - idNum(b.id));
+}
+/** Team mode: final teams with picks honoured where they fit (2 per side), everyone else auto-balanced. */
+function lobbyTeams(members) {
+  return balanceTeams(members.map((m) => ({ id: m.id, pick: m.team })), 2);
+}
+function modeLimits(s) {
+  if (!s) return { min: 2, max: 2, label: '' };
+  if (s.game === 'duel') {
+    if (s.dmode === 'brawl') return { min: 2, max: 4, label: 'BRAWL NEEDS 2–4 PILOTS (BEST WITH 3–4)' };
+    if (s.dmode === 'team') return { min: 2, max: 4, label: 'TEAM ROUNDS NEED 2–4 PILOTS (2v2 BEST)' };
+    return { min: 2, max: 2, label: '1v1 ROUNDS NEED EXACTLY 2 PILOTS — PICK BRAWL OR 2v2 FOR MORE' };
+  }
+  return { min: 2, max: 2, label: 'NEEDS EXACTLY 2 PLAYERS' };
+}
+/** Host start state: {ok (everyone ready), force (override allowed), wait (seconds until override), hint}. */
+function startState() {
+  const r = { ok: false, force: false, wait: 0, hint: '' };
+  if (!lobby || !lobby.isHost || lobby.phase !== 'room' || !net || !net.connected) return r;
+  const M = lobbyMembers(), L = modeLimits(lobby.settings);
+  const others = M.filter((m) => !m.me);
+  if (!others.length) { r.hint = 'Waiting for players — share the code or the invite link'; lobby.forceSince = 0; return r; }
+  if (M.length < L.min || M.length > L.max) { r.hint = L.label; lobby.forceSince = 0; return r; }
+  const away = others.filter((m) => !m.inLobby || m.st === 'reconnecting');
+  if (away.length) { r.hint = `${away[0].name} is ${away[0].st === 'reconnecting' ? 'reconnecting' : 'still on the results screen'}…`; lobby.forceSince = 0; return r; }
+  if (!lobby.me.ready) { r.hint = 'Press READY when you are set'; lobby.forceSince = 0; return r; }
+  const notReady = others.filter((m) => !m.ready);
+  if (!notReady.length) { r.ok = true; r.hint = M.length > 2 ? 'Everyone is ready — press START' : 'Both ready — press START'; return r; }
+  if (!lobby.forceSince) lobby.forceSince = performance.now();
+  r.wait = Math.max(0, FORCE_START_S - (performance.now() - lobby.forceSince) / 1000);
+  r.force = r.wait <= 0;
+  r.hint = `Waiting for ${notReady.map((m) => m.name).join(', ')} to ready up…` + (r.force ? ' — you can force START' : ` (force start in ${Math.ceil(r.wait)} s)`);
+  return r;
+}
+function canStart() { const s = startState(); return s.ok || s.force; }
+function renderStartState() {
+  const sb = $('lbStart');
+  if (!lobby || !lobby.isHost) return;
+  const s = startState();
+  sb.disabled = !(s.ok || s.force);
+  sb.textContent = s.ok ? 'START' : s.force ? 'FORCE START' : 'START';
+  if (lobby.phase === 'room' && !lobby.mismatch) $('lbHint').textContent = s.hint;
+}
+
+function memberPick(p, duel, ground) {
+  if (duel) return 'JETPACK PILOT';
+  if (ground) {
+    const c = p.cls || 'TROOPER';
+    const lo = p.load && WMOD && WMOD.WEAPONS[p.load.p] ? ` · ${WMOD.WEAPONS[p.load.p].short}${WMOD.WEAPONS[p.load.s] ? ' + ' + WMOD.WEAPONS[p.load.s].short : ''}` : '';
+    return `${c}${lo}`;
+  }
+  const sp = SHIPS[p.ship];
+  return sp ? `${sp.name || p.ship} · ${sp.faction === 'throne' ? 'HOLLOW THRONE' : 'VANGUARD ACCORD'}` : p.ship;
 }
 
 function renderLobby() {
@@ -462,37 +583,48 @@ function renderLobby() {
   $('lobbyRoom').classList.toggle('hidden', !room);
   renderLobbyNet();
   if (!room) return;
-  // player cards
-  const card = (el, who, p, mine) => {
-    el.replaceChildren();
-    el.className = 'lb-card' + (p ? '' : ' empty');
-    const w = document.createElement('div'); w.className = 'who'; w.textContent = who;
-    const n = document.createElement('div'); n.className = 'nm';
-    const k = document.createElement('div'); k.className = 'pk';
-    const r = document.createElement('div'); r.className = 'rd';
-    if (!p) { n.textContent = 'waiting…'; el.append(w, n); return; }
-    n.textContent = p.name;
-    if (duel) k.textContent = mine ? 'JETPACK PILOT · ' + (host ? 'VANGUARD ACCORD' : 'HOLLOW THRONE') : 'JETPACK PILOT · ' + (host ? 'HOLLOW THRONE' : 'VANGUARD ACCORD');
-    else if (ground) {
-      const c = p.cls || 'TROOPER';
-      const lo = p.load && WMOD && WMOD.WEAPONS[p.load.p] ? ` · ${WMOD.WEAPONS[p.load.p].short}${WMOD.WEAPONS[p.load.s] ? ' + ' + WMOD.WEAPONS[p.load.s].short : ''}` : '';
-      k.textContent = `${c}${lo}`;
-    } else {
-      const sp = SHIPS[p.ship];
-      k.textContent = sp ? `${sp.name || p.ship} · ${sp.faction === 'throne' ? 'HOLLOW THRONE' : 'VANGUARD ACCORD'}` : p.ship;
-    }
-    r.textContent = !p.inLobby ? 'IN MATCH / RESULTS…' : p.ready ? 'READY ✓' : 'NOT READY';
-    r.className = 'rd' + (p.ready && p.inLobby ? ' on' : '');
-    el.append(w, n, k, r);
-    if (mine) el.style.borderColor = 'rgba(95,232,255,.45)'; else el.style.borderColor = '';
-  };
-  const meP = { ...myLobbyState(), name: settings.name };
-  card($('lbMe'), host ? 'YOU · HOST' : 'YOU · GUEST', meP, true);
-  card($('lbThem'), host ? 'GUEST' : 'HOST', lobby.them, false);
-  // host settings (live; read-only for the guest)
-  const box = $('lbSettings');
+  // ---- player list
+  const M = lobbyMembers();
+  const team = duel && s && s.dmode === 'team';
+  const teams = team ? lobbyTeams(M) : null;
+  const max = net ? net.maxPlayers : 2;
+  $('lbCount').textContent = `${M.length} / ${max}`;
+  const box = $('lbPlayers');
   box.replaceChildren();
-  $('lbSetNote').textContent = host ? 'you are the host — the guest sees changes live' : 'picked by the host';
+  for (const p of M) {
+    const row = document.createElement('div');
+    row.className = 'lb-row' + (p.me ? ' me' : '') + (p.st === 'reconnecting' ? ' recon' : '');
+    const nm = document.createElement('div'); nm.className = 'nm';
+    nm.textContent = p.name;
+    const tag = document.createElement('small'); tag.textContent = (p.id === 'p0' ? ' HOST' : '') + (p.me ? ' · YOU' : '');
+    nm.appendChild(tag);
+    const pk = document.createElement('div'); pk.className = 'pk'; pk.textContent = memberPick(p, duel, ground);
+    const tm = document.createElement('div'); tm.className = 'tm';
+    if (team) {
+      const t = teams[p.id] || 'blue';
+      tm.textContent = (t === 'blue' ? 'ACCORD' : 'THRONE') + (p.team === 'auto' ? ' (AUTO)' : '');
+      tm.style.color = t === 'blue' ? 'var(--cyan)' : 'var(--red)';
+    } else if (duel && s && s.dmode === 'brawl') tm.textContent = 'FREE-FOR-ALL';
+    const rd = document.createElement('div');
+    rd.className = 'rd' + (p.ready && p.inLobby ? ' on' : '');
+    rd.textContent = p.st === 'reconnecting' ? 'RECONNECTING…' : !p.inLobby ? 'IN MATCH' : p.ready ? 'READY ✓' : 'NOT READY';
+    const nt = document.createElement('div'); nt.className = 'nt';
+    if (p.me) nt.textContent = net && !host && net.ping ? `${net.ping} ms · ${net.path ? net.path.type : '…'}` : '';
+    else if (p.id === 'p0' && net && !host) nt.textContent = `${net.ping} ms · ${net.path ? net.path.type : '…'}`;
+    else nt.textContent = p.ping != null ? `${p.ping} ms${p.path ? ' · ' + p.path : ''}` : '';
+    if (/RELAY/.test(nt.textContent)) nt.classList.add('relay');
+    row.append(nm, pk, tm, rd, nt);
+    if (host && !p.me) {
+      const k = document.createElement('button'); k.className = 'sm kick'; k.textContent = 'KICK'; k.title = 'Remove ' + p.name + ' from the room';
+      k.onclick = () => { if (net) { net.kick(p.id); audio.ui && audio.ui(); } };
+      row.appendChild(k);
+    }
+    box.appendChild(row);
+  }
+  // ---- host settings (live; read-only for guests)
+  const sbox = $('lbSettings');
+  sbox.replaceChildren();
+  $('lbSetNote').textContent = host ? 'you are the host — everyone sees changes live' : 'picked by the host';
   if (s) {
     const row = (label, field, list) => {
       const r = document.createElement('div'); r.className = 'row';
@@ -502,14 +634,16 @@ function renderLobby() {
         const o = document.createElement('div');
         o.className = 'opt' + (s[field] === val ? ' sel' : '') + (host ? '' : ' ro');
         o.textContent = text;
-        if (host) o.onclick = () => { s[field] = val; audio.ui && audio.ui(); net && net.send('settings', s); renderLobby(); };
+        if (host) o.onclick = () => { s[field] = val; audio.ui && audio.ui(); net && net.send('settings', s); lobby.forceSince = 0; renderLobby(); };
         r.appendChild(o);
       }
-      box.appendChild(r);
+      sbox.appendChild(r);
     };
     if (duel) {
+      row('MODE', 'dmode', DMODES);
       row('ARENA', 'arena', [['sunspire', 'SUNSPIRE'], ['halo', 'TWIN HALO']]);
-      row('ROUNDS TO WIN', 'roundsToWin', [[3, '3'], [5, '5'], [7, '7']]);
+      if (s.dmode === 'brawl') row('KILLS TO WIN', 'frags', [[5, '5'], [10, '10'], [15, '15']]);
+      else row('ROUNDS TO WIN', 'roundsToWin', [[3, '3'], [5, '5'], [7, '7']]);
     } else if (ground) {
       row('MODE', 'gmode', [['conquest', 'CONQUEST'], ['siege', 'SIEGE']]);
       row('TEAMS', 'mode', [['coop', 'CO-OP vs AI'], ['versus', 'VERSUS']]);
@@ -519,15 +653,18 @@ function renderLobby() {
       row('KILLS TO WIN', 'killsToWin', [[5, '5'], [10, '10'], [15, '15']]);
     }
   }
-  // my ship / class picker
-  $('lbPickHead').textContent = duel ? 'LOADOUT' : ground ? 'YOUR CLASS & LOADOUT' : 'YOUR STARFIGHTER';
+  // ---- my ship / class / team picker
+  $('lbPickHead').textContent = duel ? (team ? 'YOUR TEAM' : 'LOADOUT') : ground ? 'YOUR CLASS & LOADOUT' : 'YOUR STARFIGHTER';
   const pick = $('lbPick');
   pick.replaceChildren();
   const optRow = (items) => { const r = document.createElement('div'); r.className = 'row'; r.style.margin = '3px 0'; r.append(...items); pick.appendChild(r); };
   const mkOpt = (text, sel, fn, title) => { const o = document.createElement('div'); o.className = 'opt' + (sel ? ' sel' : ''); o.textContent = text; if (title) o.title = title; o.onclick = () => { fn(); audio.ui && audio.ui(); saveSettings(); sendLobby(); renderLobby(); }; return o; };
   if (duel) {
+    if (team) optRow([['auto', 'AUTO-BALANCE'], ['blue', 'VANGUARD ACCORD'], ['red', 'HOLLOW THRONE']].map(([k, t]) => mkOpt(t, lobby.me.team === k, () => { lobby.me.team = k; })));
     const d = document.createElement('div'); d.className = 'lb-set';
-    d.textContent = 'Everyone starts each round with the Arc Pistol — grab weapons, armor and power-ups in the arena.';
+    d.textContent = s && s.dmode === 'brawl' ? 'Free-for-all: everyone for themselves, respawn after 3 s — first to the kill limit (or most kills when the 5:00 clock runs out) wins.'
+      : team ? 'Teams of up to two: a round ends when one team is wiped out. No friendly fire; your teammate is marked through walls.'
+      : 'Everyone starts each round with the Arc Pistol — grab weapons, armor and power-ups in the arena.';
     pick.appendChild(d);
   } else if (ground) {
     optRow(GCLASS_ORDER.map(k => mkOpt(k, settings.gclass === k, () => { settings.gclass = k; })));
@@ -541,20 +678,22 @@ function renderLobby() {
   } else {
     optRow(SHIP_ORDER.filter(k => SHIPS[k]).map(k => mkOpt(SHIPS[k].name || k, settings.ship === k, () => { settings.ship = k; }, SHIPS[k].role || '')));
   }
-  // ready / start
+  // ---- ready / start / late join
+  const hostP = lobby.players.get('p0');
+  const matchRunning = !host && hostP && !hostP.inLobby && duel;
   const rb = $('lbReady');
-  rb.textContent = lobby.me.ready ? 'READY ✓' : 'READY';
-  rb.classList.toggle('ready', !!lobby.me.ready);
-  rb.disabled = !!lobby.mismatch || !(net && net.connected);
+  rb.textContent = matchRunning ? 'JOIN MATCH IN PROGRESS' : lobby.me.ready ? 'READY ✓' : 'READY';
+  rb.classList.toggle('ready', !matchRunning && !!lobby.me.ready);
+  rb.disabled = !!lobby.mismatch || !(net && net.connected) || (matchRunning && lobby.lateAsked);
   const sb = $('lbStart');
   sb.classList.toggle('hidden', !host);
-  sb.disabled = !canStart();
   let hint = '';
   if (lobby.mismatch) hint = lobby.mismatch.message;
-  else if (!lobby.them) hint = 'Waiting for your friend…';
-  else if (!lobby.them.inLobby) hint = `${lobby.them.name} is still on the results screen…`;
-  else if (host) hint = canStart() ? 'Both ready — press START' : !lobby.me.ready ? 'Press READY when you are set' : `Waiting for ${lobby.them.name} to ready up…`;
-  else hint = !lobby.me.ready ? 'Press READY — the host starts the match' : lobby.them.ready ? 'Waiting for the host to press START…' : 'Waiting for the host to ready up…';
+  else if (host) { renderStartState(); return; }
+  else if (matchRunning) hint = lobby.lateAsked ? 'Joining the match…' : 'A match is running — join now (you spectate until the next round / respawn)';
+  else if (!hostP) hint = 'Waiting for the host…';
+  else if (!hostP.inLobby) hint = `${hostP.name} is still on the results screen…`;
+  else hint = !lobby.me.ready ? 'Press READY — the host starts the match' : hostP.ready ? 'Waiting for the host to press START…' : 'Waiting for the host to ready up…';
   $('lbHint').textContent = hint;
 }
 
@@ -564,7 +703,10 @@ function renderLobbyNet() {
   el.replaceChildren();
   if (!net) { el.textContent = `RELAY SETTING: ${Net.iceLabel()}`; return; }
   const parts = [];
-  if (net.connected) {
+  if (net.isHost && net.connected) {
+    parts.push(['PLAYERS ', `${net.playerCount} / ${net.maxPlayers}`]);
+    if (net.playerCount > 1) parts.push(['STATE RATE ', `${net.stateHz()} Hz`]);
+  } else if (net.connected) {
     const s = net.netStats();
     parts.push(['PING ', `${s.ping} ms`]);
     parts.push(['LINK ', s.path || 'checking…', s.path === 'RELAY' ? 'relay' : '']);
@@ -579,6 +721,15 @@ function renderLobbyNet() {
 
 function toggleReady() {
   if (!lobby || lobby.phase !== 'room' || lobby.mismatch) return;
+  const hostP = lobby.players.get('p0');
+  if (!lobby.isHost && hostP && !hostP.inLobby && lobby.settings && lobby.settings.game === 'duel') {
+    // late join: ask the host to let us into the running match
+    lobby.lateAsked = true;
+    net.send('latejoin', { name: settings.name }, 'p0');
+    setTimeout(() => { if (lobby && lobby.lateAsked && lobby.phase === 'room') { lobby.lateAsked = false; renderLobby(); } }, 5000);
+    renderLobby();
+    return;
+  }
   lobby.me.ready = !lobby.me.ready;
   audio.ui && audio.ui();
   sendLobby();
@@ -588,23 +739,29 @@ function toggleReady() {
 function hostStart() {
   if (!canStart()) return;
   if (lobby.settings.game === 'starfighter') lobby.settings.seed = (Math.random() * 1e9) | 0; // fresh asteroid field each match
+  const M = lobbyMembers();
+  const teams = lobby.settings.game === 'duel' && lobby.settings.dmode === 'team' ? lobbyTeams(M) : null;
+  const roster = M.map((m, i) => ({ id: m.id, name: m.name, team: teams ? teams[m.id] : (lobby.settings.game === 'duel' && lobby.settings.dmode === 'duel' ? (i === 0 ? 'blue' : 'red') : null) }));
   net.send('settings', lobby.settings);
-  net.send('start', { settings: lobby.settings });
-  launchMatch();
+  net.send('start', { settings: lobby.settings, roster });
+  launchMatch(roster);
 }
 
-/** Both peers: leave the lobby and start the match with lobby.settings. */
-function launchMatch() {
-  const s = lobby.settings, them = lobby.them || cleanRemoteLobby(net && net.remoteHello);
+/** Both peers: leave the lobby and start the match with lobby.settings. roster = [{id, name, team}] (everyone in the match). */
+function launchMatch(roster, late = false) {
+  const s = lobby.settings, them = lobbyThem() || cleanRemoteLobby(net && net.remoteHello);
   lobby.phase = 'ingame';
   lobby.me.ready = false;
+  lobby.lateAsked = false;
+  lobby.matchRoster = roster || null;
   sendLobby();
   clearInterval(lobbyTimer);
   $('lobby').classList.add('hidden');
   chat.setEnabled(true);
   if (net) net.announceHold(25000); // world build + shader warm-up can freeze this tab for seconds
   if (s.game === 'duel') {
-    launchDuel({ online: true, isHost: lobby.isHost, arena: s.arena, roundsToWin: s.roundsToWin, rivalName: them.name });
+    launchDuel({ online: true, isHost: lobby.isHost, arena: s.arena, roundsToWin: s.roundsToWin, rivalName: them.name, dmode: s.dmode, frags: s.frags,
+      roster: roster || null, myId: net ? net.myId : 'p0', late });
     return;
   }
   if (s.game === 'ground') {
@@ -624,8 +781,10 @@ function returnToLobby(note) {
   if (!net || net.state === 'closed' || !lobby) { backToMenu(); return; }
   lobby.phase = 'room';
   lobby.me.ready = false;
+  lobby.forceSince = 0;
   showLobby();
   sendLobby();
+  onRoster(net.players());
   if (note) lobbySys(note);
 }
 
@@ -673,22 +832,23 @@ function sendChat(raw) {
   showChat(sanitizeName(settings.name), text, 'me');
   return true;
 }
-let chatRecvAt = [];
-function onChat(p) {
+const chatRecvAt = new Map();
+function onChat(p, from) {
   const text = sanitizeChat(p && p.text);
   if (!text) return;
   const t = performance.now();
-  chatRecvAt = chatRecvAt.filter(x => t - x < 5000);
-  if (chatRecvAt.length >= 10) return; // flood guard
-  chatRecvAt.push(t);
-  const who = lobby && lobby.them ? lobby.them.name : sanitizeName(net && net.remoteHello && net.remoteHello.name, 'RIVAL');
+  const key = from || 'p?';
+  const arr = (chatRecvAt.get(key) || []).filter(x => t - x < 5000);
+  if (arr.length >= 10) return; // flood guard (per sender)
+  arr.push(t); chatRecvAt.set(key, arr);
+  const who = from ? playerName(from) : (lobbyThem() ? lobbyThem().name : sanitizeName(net && net.remoteHello && net.remoteHello.name, 'RIVAL'));
   showChat(who, text, 'them');
 }
 chat.onSend = (text) => sendChat(text);
 chat.onOpenChange = () => { keys.clear(); };
 
 // ---- connection lifecycle ----
-function rivalLabel() { return (lobby && lobby.them && lobby.them.name) || (online && online.rivalName) || 'RIVAL'; }
+function rivalLabel() { return (lobby && !lobby.isHost ? 'HOST' : null) || (lobbyThem() && lobbyThem().name) || (online && online.rivalName) || 'RIVAL'; }
 function onReconnecting(d) {
   recon.show(d.deadline, rivalLabel());
   if (lobby) { lobbySys('Connection dropped — reconnecting…'); renderLobby(); }
@@ -710,10 +870,11 @@ function onReconnected() {
 }
 function onVersionMismatch(d) {
   if (!lobby) return;
+  if (lobby.isHost && d && d.id && d.id !== 'p0') { lobbySys(`A player on a different build (${d.remote}) was turned away — they need to refresh.`); return; }
   lobby.mismatch = d;
   lobby.me.ready = false;
   lobbyError(d.message);
-  lobbySys(`Version mismatch: you ${d.local}, friend ${d.remote}.`);
+  lobbySys(`Version mismatch: you ${d.local}, host ${d.remote}.`);
   renderLobby();
 }
 
@@ -789,7 +950,7 @@ function onGroundExit(why, extra, opts) {
 }
 
 // ---------- skyfall duel (separate game loop in duel.js) ----------
-let duelActive = false;
+let duelActive = false, duelRef = null;
 async function launchDuel(opts) {
   duelActive = true;
   $('menu').classList.add('hidden');
@@ -797,11 +958,12 @@ async function launchDuel(opts) {
   audio.init();
   try {
     const mod = await import('./duel.js');
-    await mod.startDuel({
+    duelRef = await mod.startDuel({
       container: $('game'),
       settings: {
         name: settings.name, rivalName: opts.rivalName, difficulty: settings.difficulty,
         arena: opts.online ? opts.arena : settings.darena, roundsToWin: opts.online ? opts.roundsToWin : settings.drounds,
+        dmode: opts.online ? opts.dmode || 'duel' : 'duel', frags: opts.frags || 10, roster: opts.roster || null, myId: opts.myId || null, late: !!opts.late,
       },
       net: opts.online ? net : null,
       isHost: !!opts.isHost,
@@ -820,8 +982,8 @@ async function launchDuel(opts) {
   }
 }
 function onDuelExit(why, extra, opts) {
-  duelActive = false;
-  if (why === 'again') { launchDuel(opts); return; }
+  duelActive = false; duelRef = null;
+  if (why === 'again') { launchDuel({ ...opts, late: false }); return; }
   document.body.style.cursor = '';
   if (why === 'lobby' && opts.online) { returnToLobby(extra && extra.note); return; }
   backToMenu();
@@ -1154,23 +1316,38 @@ function onCombatEvent(type, d) {
 }
 
 // ---------- online messages ----------
-function onNetMessage(type, p) {
-  // lobby-level messages work in every phase (lobby, starfighter, ground)
+function onNetMessage(type, p, from) {
+  // lobby-level messages work in every phase (lobby, starfighter, ground, duel)
   switch (type) {
-    case 'chat': onChat(p); return;
+    case 'chat': onChat(p, from); return;
     case 'hello':
-      if (lobby && !lobby.them) { lobby.them = cleanRemoteLobby({ ...p, ready: false, inLobby: true }); renderLobby(); }
+      if (lobby && from && !lobby.players.has(from)) { lobby.players.set(from, cleanRemoteLobby({ ...p, ready: false, inLobby: true })); if (lobby.phase === 'room') renderLobby(); }
       return;
     case 'lobby':
-      if (lobby) { const had = !!lobby.them; lobby.them = cleanRemoteLobby(p); if (!had) lobbySys(`${lobby.them.name} joined.`); renderLobby(); }
+      if (lobby && from) {
+        const prev = lobby.players.get(from);
+        const np = cleanRemoteLobby(p);
+        if (prev) { np.st = prev.st; np.ping = prev.ping; np.path = prev.path; }
+        lobby.players.set(from, np);
+        if (lobby.phase === 'room') renderLobby();
+      }
       return;
     case 'settings':
-      if (lobby && !lobby.isHost) { lobby.settings = cleanSettings(p); renderLobby(); }
+      if (lobby && !lobby.isHost && from === 'p0') { lobby.settings = cleanSettings(p); if (lobby.phase === 'room') renderLobby(); }
       return;
-    case 'start':
-      if (lobby && !lobby.isHost && lobby.phase === 'room' && !lobby.mismatch && !running && !groundActive && !duelActive) {
-        lobby.settings = cleanSettings(p && p.settings ? p.settings : lobby.settings);
-        launchMatch();
+    case 'start': {
+      if (!lobby || lobby.isHost || from !== 'p0' || lobby.phase !== 'room' || lobby.mismatch || running || groundActive || duelActive) return;
+      lobby.settings = cleanSettings(p && p.settings ? p.settings : lobby.settings);
+      const roster = cleanRoster(p && p.roster);
+      // multi-player rosters list who plays; a player who wasn't in the lobby at START stays behind (and can join late)
+      if (roster && net && net.myId && !roster.some((r) => r.id === net.myId)) { lobbySys('A match started without you — you can join it in progress.'); renderLobby(); return; }
+      launchMatch(roster, !!(p && p.late));
+      return;
+    }
+    case 'latejoin':
+      if (lobby && lobby.isHost && from && duelActive && duelRef && duelRef.addLatePlayer) {
+        const roster = duelRef.addLatePlayer(from, playerName(from));
+        if (roster) net.send('start', { settings: lobby.settings, roster, late: 1 }, from);
       }
       return;
   }
@@ -1297,6 +1474,7 @@ function onRivalLeft() {
 
 function onDisconnected(reason) {
   recon.hide();
+  if (lobby && net && net.isHost && net.state !== 'closed' && !running && !groundActive && !duelActive) { renderLobby(); return; } // a guest left: the room stays open
   if (lobby && !running && !groundActive && !duelActive) {
     if (!lobbyCancelled) { lobbyError('Connection lost' + (reason ? ': ' + reason : '.')); lobbySys('The connection is gone — LEAVE and host / join again.'); }
     lobby.me.ready = false;
@@ -1487,6 +1665,7 @@ if (!bootInvite() && auto && settings.mode !== 'online' && settings.game !== 'gr
 netGraph.source = () => {
   if (!net || net.state === 'idle') return null;
   const s = net.netStats();
+  if (s.isHost && s.peers && s.peers.length > 1) s.peerLines = s.peers.map((x) => `${x.id} ${String(x.name).slice(0, 10).padEnd(10)} ${String(x.ping).padStart(4)} ms ${x.path || '…'}${x.state !== 'open' ? ' ' + x.state.toUpperCase() : ''} ↑${Math.round(x.outBps / 102.4) / 10}K`);
   if (running && online && remote) s.extra = `RIVAL  ${remote.interpMode} · err ${remote.smoother.magnitude.toFixed(2)} m · hits ok ${online.accepted} / rejected ${online.rejected}`;
   else if (groundActive && window.__ground && window.__ground.netExtra) s.extra = window.__ground.netExtra();
   else if (duelActive && window.__duel && window.__duel.netExtra) s.extra = window.__duel.netExtra();

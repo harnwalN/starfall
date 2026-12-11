@@ -1,5 +1,6 @@
 // STARFALL: SKYFALL DUEL — the jetpack pilot: movement physics (run / sprint / slide / jump / sustained jetpack /
-// air dash / wall-kick / grapple / jump pads), health + armor + power-ups, the network proxy (DuelRemote) and
+// air dash / wall-kick / grapple / jump pads / updraft lifts / reserve fuel / out-of-bounds recovery), health + armor
+// + power-ups, the network proxy (DuelRemote) and
 // the local input + third/first-person camera (DuelController).
 // The simulation part (DuelPilot, DuelRemote) has no DOM dependency: headless tests and bots drive it directly.
 import * as THREE from 'three';
@@ -12,7 +13,10 @@ export const MOVE = {
   JUMP_V: 8.4, COYOTE: 0.1,
   AIR_ACCEL: 14, AIR_MAX: 10, AIR_DRAG: 0.08,
   JET_UP: 40, JET_RESCUE: 1.6, JET_VMAX: 11, JET_HACCEL: 22, JET_HMAX: 16,
-  FUEL: 100, FUEL_DRAIN: 30, FUEL_REGEN_GROUND: 65, FUEL_REGEN_AIR: 10, FUEL_GROUND_DELAY: 0.25, FUEL_AIR_DELAY: 0.9,
+  FUEL: 100, FUEL_DRAIN: 30, FUEL_REGEN_GROUND: 85, FUEL_REGEN_AIR: 13, FUEL_GROUND_DELAY: 0.15, FUEL_AIR_DELAY: 0.8,
+  FUEL_RESERVE: 25, // emergency reserve: once per airborne stretch, kicks in when the tank runs dry while falling
+  LIFT_V: 13, LIFT_ACC: 48, LIFT_HOVER: 2.1, // updraft columns: rise speed, response, hover height above the top tier
+  RECOVER_DMG: 25, // brawl: falling out of bounds teleports you back to safe ground for this (non-lethal) penalty
   DASH_SPEED: 26, DASH_TIME: 0.15, DASH_EXIT: 15, DASH_CHARGES: 2, DASH_RECHARGE: 2.2,
   WALLKICK_OUT: 9, WALLKICK_UP: 9.5, WALLKICK_CD: 0.3,
   GRAPPLE_RANGE: 48, GRAPPLE_PULL: 52, GRAPPLE_MAX: 30, GRAPPLE_CD: 6, GRAPPLE_MISS_CD: 1, GRAPPLE_MAX_T: 2.6, GRAPPLE_JUMP: 6,
@@ -23,8 +27,9 @@ export const MOVE = {
 };
 
 // duel weapon key -> infantry gun model used by the shared soldier mesh (soldier.js)
-const MESH_GUN = { arc: 'pistol', smg: 'smg', scatter: 'scatter', disc: 'charge', swarm: 'rocket', rail: 'sniper' };
-export const WEAPON_INDEX = ['arc', 'smg', 'scatter', 'disc', 'swarm', 'rail'];
+const MESH_GUN = { arc: 'pistol', smg: 'smg', scatter: 'scatter', disc: 'charge', swarm: 'rocket', rail: 'sniper', lobber: 'rocket', helix: 'smg', flak: 'scatter', vortex: 'charge', coil: 'pistol' };
+// network weapon index (d_state.w): the original six keep their indices, newer weapons are appended
+export const WEAPON_INDEX = ['arc', 'smg', 'scatter', 'disc', 'swarm', 'rail', 'lobber', 'helix', 'flak', 'vortex', 'coil'];
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const damp = (cur, target, rate, dt) => cur + (target - cur) * (1 - Math.exp(-rate * dt));
@@ -62,7 +67,8 @@ export class DuelPilot {
     this.anim = { phase: 0, speed: 0, firing: false, aiming: false, dead: false, recoil: 0, moveDir: 0, jet: 0, slide: false, tumble: 0, sprint: false, swap: 0, mantle: -1, roll: 0 };
     this.weaponKey = 'pistol';
     this._col = {};
-    this.stats = { dashes: 0, airTime: 0, wallKicks: 0, grapples: 0, pads: 0, slides: 0 };
+    this.stats = { dashes: 0, airTime: 0, wallKicks: 0, grapples: 0, pads: 0, slides: 0, lifts: 0, recovers: 0, falls: 0 };
+    this.fallRecover = !!opts.fallRecover; // brawl: out of bounds -> teleport back (else: elimination)
     this.reset({ p: [0, 0, 0], yaw: 0 });
   }
 
@@ -80,6 +86,7 @@ export class DuelPilot {
     this.grapple = null; this.grappleCd = 0;
     this.sliding = false; this.slideCd = 0; this.crouching = false; this.height = MOVE.HEIGHT;
     this.padCd = 0; this.barrierT = 0;
+    this.reserve = true; this.lift = null; this.pullT = 0;
     this.sinceDamage = 99; this.damageTaken = 0;
     this.knockT = 0;
     this.sprinting = false;
@@ -144,6 +151,15 @@ export class DuelPilot {
     this._ev('death', { cause, by: info.by || null, head: !!info.head });
   }
 
+  /** Vortex pull: acceleration (m/s^2) toward a field centre for dt seconds. Lifts grounded pilots off their feet. */
+  pull(ax, ay, az, dt) {
+    if (!this.alive) return;
+    const v = this.velocity;
+    v.x += ax * dt; v.y += ay * dt; v.z += az * dt;
+    if (this.grounded && Math.hypot(ax, az) > 6) { v.y = Math.max(v.y, 2.6); this.position.y += 0.03; this.grounded = false; this.sliding = false; }
+    this.pullT = 0.15;
+  }
+
   heal(n, cap = MOVE.HP) { if (!this.alive) return 0; const b = this.hp; this.hp = Math.min(cap, this.hp + n); return this.hp - b; }
   addArmor(n) { const b = this.armor; this.armor = Math.min(MOVE.ARMOR_MAX, this.armor + n); return this.armor - b; }
 
@@ -167,6 +183,7 @@ export class DuelPilot {
     if (!this.grapple) this.grappleCd = Math.max(0, this.grappleCd - dt);
     this.slideCd = Math.max(0, this.slideCd - dt);
     this.padCd = Math.max(0, this.padCd - dt);
+    this.pullT = Math.max(0, this.pullT - dt);
     this.barrierT = Math.max(0, this.barrierT - dt);
     this.knockT = Math.max(0, this.knockT - dt);
     this.overT = Math.max(0, this.overT - dt);
@@ -288,7 +305,7 @@ export class DuelPilot {
     }
 
     // ---- integrate
-    let jet = false;
+    let jet = false, lift = null;
     if (this.dashT > 0) {
       this.dashT -= h;
       if (this.dashT <= 0) {
@@ -316,6 +333,19 @@ export class DuelPilot {
         const blk = A.raycast(ex, ey, ez, tx, ty, tz, d - 0.8);
         if (blk) this._releaseGrapple(false);
       }
+    } else if ((lift = A.liftAt(p.x, p.y, p.z))) {
+      // updraft column: rise to a hover just above the top tier, full air control to step off
+      if (lift !== this.lift) { this.lift = lift; this.stats.lifts++; this._ev('lift', { id: lift.id }); }
+      const top = lift.y1 + M.LIFT_HOVER;
+      const want = clamp((top - p.y) * 5, -4, M.LIFT_V * haste);
+      v.y += clamp(want - v.y, -M.LIFT_ACC * h, M.LIFT_ACC * h);
+      if (this.grounded && want > 0.5) { this.grounded = false; p.y += 0.02; this.sliding = false; }
+      if (hasWish) {
+        const cur = v.x * wish[0] + v.z * wish[1], max = M.AIR_MAX * haste;
+        if (cur < max) { const add = Math.min(M.AIR_ACCEL * 1.4 * h, max - cur); v.x += wish[0] * add; v.z += wish[1] * add; }
+      } else { const dr = Math.exp(-2.5 * h); v.x *= dr; v.z *= dr; }
+      if (this.fuel < M.FUEL) this.fuel = Math.min(M.FUEL, this.fuel + M.FUEL_REGEN_GROUND * 0.6 * h);
+      this.reserve = true;
     } else if (this.grounded && !this.sliding) {
       const speed = (this.crouching ? M.CROUCH : this.sprinting ? M.SPRINT : M.RUN) * haste;
       const tx = hasWish ? wish[0] * speed : 0, tz = hasWish ? wish[1] * speed : 0;
@@ -336,6 +366,7 @@ export class DuelPilot {
       }
       v.y -= M.GRAV * h;
     } else {
+      if (inp.jumpHeld && this.fuel <= 0 && this.reserve && v.y < -2) { this.reserve = false; this.fuel = M.FUEL_RESERVE; this._ev('reserve'); }
       jet = !!inp.jumpHeld && this.fuel > 0;
       const nearCeil = p.y > this.arena.ceil - 4;
       if (jet) {
@@ -354,6 +385,7 @@ export class DuelPilot {
       v.y -= M.GRAV * h;
       const dr = Math.exp(-M.AIR_DRAG * h); v.x *= dr; v.z *= dr;
     }
+    if (!lift && this.lift) this.lift = null;
     if (jet !== this.jetting) { this.jetting = jet; this._ev(jet ? 'jet_on' : 'jet_off'); }
     if (jet) this.sinceJet = 0; else this.sinceJet += h;
 
@@ -361,10 +393,15 @@ export class DuelPilot {
     const wasGrounded = this.grounded, vyBefore = v.y;
     p.x += v.x * h; p.y += v.y * h; p.z += v.z * h;
     const st = A.collide(p, v, M.RADIUS, this.height, this._col, h);
+    // step-down snap: walking down stairs / small ledges (<= 0.55 m) keeps you on your feet
+    if (!st.grounded && wasGrounded && v.y <= 0 && !lift && this.dashT <= 0 && this.knockT <= 0) {
+      const g = A.groundY(p.x, p.z, p.y + 0.01, M.RADIUS * 0.7, 0.01);
+      if (g > -Infinity && p.y - g <= 0.56 && p.y - g > 0.001) { p.y = g; v.y = 0; st.grounded = true; st.groundKind = A.lastGroundKind; }
+    }
     this.grounded = st.grounded && v.y <= 0.01;
     this.groundKind = st.groundKind;
     if (this.grounded) {
-      this.groundT += h; this.airT = 0; this.lastGroundT = 0;
+      this.groundT += h; this.airT = 0; this.lastGroundT = 0; this.reserve = true;
       if (!wasGrounded) this._ev('land', { speed: -vyBefore });
     } else { this.groundT = 0; this.airT += h; this.lastGroundT += h; }
 
@@ -391,8 +428,26 @@ export class DuelPilot {
       else if (this.sinceJet > M.FUEL_AIR_DELAY) this.fuel = Math.min(M.FUEL, this.fuel + M.FUEL_REGEN_AIR * (this.hasteT > 0 ? 2 : 1) * h);
     }
 
-    // ---- kill zone (fell into the cloud sea)
-    if (p.y < A.killY) this.die('fall');
+    // ---- kill zone (fell through a hazard gap into the cloud sea): brawl recovers, rounds eliminate
+    if (p.y < A.killY) {
+      this.stats.falls++;
+      if (this.fallRecover) this.recover(); else this.die('fall');
+    }
+  }
+
+  /** Out-of-bounds recovery: back to the nearest safe spot, small non-lethal penalty. */
+  recover() {
+    const A = this.arena, p = this.position;
+    const from = [p.x, p.y, p.z];
+    const s = A.recoverPoint(p.x, p.z);
+    p.set(s.p[0], s.p[1] + 0.05, s.p[2]);
+    this.velocity.set(0, 0, 0);
+    this.grapple = null; this.dashT = 0; this.sliding = false; this.jetting = false;
+    this.fuel = MOVE.FUEL; this.reserve = true;
+    const pen = Math.max(0, Math.min(MOVE.RECOVER_DMG, this.hp - 1));
+    if (pen > 0) { this.hp -= pen; this.sinceDamage = 0; this.damageTaken += pen; }
+    this.stats.recovers++;
+    this._ev('recover', { from, to: s.p.slice(), dmg: pen });
   }
 
   _releaseGrapple(viaJump) {

@@ -81,7 +81,7 @@ export class DuelSim {
       p.events.length = 0;
       // weapons
       const quick = I.inp && I.inp.quick, slot = I.inp ? I.inp.slot : -1, wheel = I.inp ? I.inp.wheel : 0;
-      if (slot >= 0) p.arsenal.select(['arc', 'smg', 'scatter', 'disc', 'swarm', 'rail'][slot]);
+      if (slot >= 0) p.arsenal.selectSlot(slot);
       if (wheel) p.arsenal.cycle(wheel);
       if (quick) p.arsenal.quickSwap();
       const canFire = live && p.alive;

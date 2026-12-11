@@ -82,6 +82,8 @@ export class NetGraph {
     lines.push(`IN     ${s.inPps} pkt/s  ${kb(s.inBps)}`);
     lines.push(`OUT    ${s.outPps} pkt/s  ${kb(s.outBps)}`);
     lines.push(`INTERP ${s.delay} ms${s.snapDelay != null ? `   SNAP ${s.snapDelay} ms` : ''}`);
+    if (s.players > 2) lines.push(`ROOM   ${s.players}/${s.max} players · ${s.stateHz} Hz state${s.isHost ? ` · relayed ${s.relayed}${s.relayDropped ? ' (capped ' + s.relayDropped + ')' : ''}` : ''}`);
+    if (s.peerLines) for (const l of s.peerLines) lines.push('  ' + l);
     if (s.extra) lines.push(s.extra);
     if (s.state && s.state !== 'open') lines.push(`LINK   ${s.state.toUpperCase()}`);
     this.text.textContent = lines.join('\n');

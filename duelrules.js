@@ -1,10 +1,16 @@
 // STARFALL: SKYFALL DUEL — round / pickup / power-up state machine (host-authoritative; solo runs it locally).
 // Pure logic, no DOM. Player index 0 = host (or the solo player), 1 = guest (or the bot).
+// Modes: 'duel' (1v1 rounds, the original), 'team' (rounds; score per side 0 = Accord / 1 = Throne, a round ends when
+// one side is wiped out — host feeds members + eliminations), 'brawl' (free-for-all: one long round, kills per
+// player index, first to the frag limit or most kills when the clock runs out).
+import { DUEL_WEAPONS } from './duelweapons.js';
+
 export const RULES = {
   COUNTDOWN: 3, ROUND_TIME: 90, ROUND_END: 3.6,
   RESPAWN: { weapon: 22, health: 20, armor: 25 },
   HEALTH: 50, ARMOR: 50,
   POWER_FIRST: 15, POWER_EVERY: 40, POWER_KINDS: ['over', 'aegis', 'haste'],
+  BRAWL_TIME: 300, BRAWL_RESPAWN: 3,
   PICK_R: 1.3, PICK_H: 2.2,
 };
 export const POWER_NAMES = { over: 'OVERCHARGE', aegis: 'AEGIS', haste: 'HASTE' };
@@ -14,6 +20,13 @@ export class DuelRules {
     this.arena = arena;
     this.roundsToWin = [3, 5, 7].includes(+opts.roundsToWin) ? +opts.roundsToWin : 3;
     this.onEvent = opts.onEvent || null;
+    this.mode = ['team', 'brawl'].includes(opts.mode) ? opts.mode : 'duel';
+    this.fragLimit = [5, 10, 15].includes(+opts.frags) ? +opts.frags : 10;
+    this.beforeRound = opts.beforeRound || null; // host hook: activate late joiners / rebalance before a round starts
+    this.members = [];        // team: [{id, side, spec}] (host)
+    this.aliveIds = new Set(); // team: who is still up this round (host)
+    this.aliveN = [0, 0];     // team: alive per side (replicated for the HUD)
+    this.kills = []; this.deaths = []; // brawl: per player index
     this.score = [0, 0];
     this.round = 0;
     this.phase = 'idle';      // countdown | live | end | over
@@ -31,11 +44,16 @@ export class DuelRules {
   sideOf(i) { return (i + this.round + 1) % 2; }
   spawnOf(i) { return this.arena.spawn(this.sideOf(i)); }
 
-  startMatch() { this.score = [0, 0]; this.round = 0; this.winner = -1; this.nextRound(); }
+  startMatch() { this.score = [0, 0]; this.kills = []; this.deaths = []; this.round = 0; this.winner = -1; this.nextRound(); }
 
   nextRound() {
+    if (this.beforeRound) { try { this.beforeRound(this.round + 1); } catch (e) { console.error(e); } }
     this.round++;
     this.phase = 'countdown'; this.t = RULES.COUNTDOWN; this.clock = 0;
+    if (this.mode === 'team') {
+      this.aliveIds = new Set(this.members.filter((m) => !m.spec).map((m) => m.id));
+      this._countAlive();
+    }
     this.dmg = [0, 0]; this.roundWinner = -1; this.roundReason = '';
     for (const it of this.items) { it.up = true; it.at = 0; }
     this.power.up = false; this.power.next = RULES.POWER_FIRST;
@@ -50,13 +68,16 @@ export class DuelRules {
       const before = Math.ceil(this.t);
       this.t -= dt;
       if (Math.ceil(this.t) !== before && this.t > 0) this._ev('tick', { n: Math.ceil(this.t) });
-      if (this.t <= 0) { this.phase = 'live'; this.t = RULES.ROUND_TIME; this._ev('go'); }
+      if (this.t <= 0) {
+        this.phase = 'live'; this.t = this.mode === 'brawl' ? RULES.BRAWL_TIME : RULES.ROUND_TIME; this._ev('go');
+        if (this.mode === 'team' && (!this.aliveN[0] || !this.aliveN[1]) && (this.aliveN[0] || this.aliveN[1])) this._endRound(this.aliveN[0] ? 0 : 1, 'kill');
+      }
       return;
     }
     if (this.phase === 'end') {
       this.t -= dt;
       if (this.t <= 0) {
-        if (this.winner >= 0) { this.phase = 'over'; this._ev('over', { winner: this.winner }); }
+        if (this.winner >= 0 || this.mode === 'brawl') { this.phase = 'over'; this._ev('over', { winner: this.winner }); }
         else this.nextRound();
       }
       return;
@@ -77,7 +98,57 @@ export class DuelRules {
       for (const it of this.items) if (it.up && this._near(pl.position, it.p)) this.take(i, it.id, pl);
       if (this.power.up && this._near(pl.position, this.power.p)) this.takePower(i, pl);
     }
-    if (this.t <= 0) this._timeout(pilots);
+    if (this.t <= 0) { if (this.mode === 'brawl') this._brawlEnd(this._leader(), 'time'); else this._timeout(pilots); }
+  }
+
+  // ---- brawl
+  _leader() {
+    let best = -1, bk = -1, tie = false;
+    for (let i = 0; i < this.kills.length; i++) {
+      const k = this.kills[i] || 0;
+      if (k > bk) { bk = k; best = i; tie = false; }
+      else if (k === bk) {
+        // tie-break: fewer deaths
+        const d = this.deaths[i] || 0, db = this.deaths[best] || 0;
+        if (d < db) { best = i; tie = false; } else if (d === db) tie = true;
+      }
+    }
+    return tie || bk <= 0 ? -1 : best;
+  }
+  /** Brawl: victim index died; killer index (-1 = fall / self with nobody to credit). */
+  reportKill(victim, killer = -1) {
+    if (this.mode !== 'brawl' || this.phase !== 'live') return false;
+    if (victim >= 0) this.deaths[victim] = (this.deaths[victim] || 0) + 1;
+    if (killer >= 0 && killer !== victim) {
+      this.kills[killer] = (this.kills[killer] || 0) + 1;
+      if (this.kills[killer] >= this.fragLimit) this._brawlEnd(killer, 'kill');
+    }
+    this._ev('score', { victim, killer });
+    return true;
+  }
+  _brawlEnd(w, reason) {
+    if (this.phase !== 'live') return;
+    this.winner = w; this.roundWinner = w; this.roundReason = reason;
+    this.phase = 'end'; this.t = RULES.ROUND_END;
+    this._ev('round_end', { winner: w, reason, score: this.kills.slice(), matchWinner: w });
+  }
+
+  // ---- team rounds
+  _countAlive() {
+    this.aliveN = [0, 0];
+    for (const m of this.members) if (this.aliveIds.has(m.id)) this.aliveN[m.side ? 1 : 0]++;
+  }
+  /** Team: player id is out of this round (death, fall or left). Ends the round when a side is wiped out. */
+  reportElim(id, cause = 'shot') {
+    if (this.mode !== 'team') return false;
+    this.aliveIds.delete(id);
+    this._countAlive();
+    if (this.phase !== 'live' && this.phase !== 'countdown') return true;
+    const [a, b] = this.aliveN;
+    if (a > 0 && b > 0) return true;
+    if (this.phase === 'countdown') return true; // left during the countdown: resolved when the round goes live
+    this._endRound(a === 0 && b === 0 ? -1 : a === 0 ? 1 : 0, cause === 'fall' ? 'fall' : 'kill');
+    return true;
   }
 
   _near(pos, p) {
@@ -89,7 +160,7 @@ export class DuelRules {
     if (!it || !it.up || this.phase !== 'live') return false;
     if (pilot && pilot.arsenal && it.kind === 'weapon') {
       const W = pilot.arsenal;
-      const max = { smg: 200, scatter: 16, disc: 16, swarm: 12, rail: 10 }[it.item] || 0;
+      const max = (DUEL_WEAPONS[it.item] && DUEL_WEAPONS[it.item].max) || 0;
       if (W.owned[it.item] && W.ammo[it.item] >= max) return false; // full: leave it for later
     }
     if (pilot && it.kind === 'health' && pilot.hp >= 150) return false;
@@ -148,11 +219,18 @@ export class DuelRules {
   pack() {
     let up = 0;
     for (const it of this.items) if (it.up) up |= 1 << it.id;
-    return {
+    const o = {
       r: this.round, ph: this.phase, t: Math.round(this.t * 1000), s: this.score.slice(), w: this.winner,
       rw: this.roundWinner, rr: this.roundReason, it: up, pu: this.power.up ? 1 : 0, pk: this.power.kind, rtw: this.roundsToWin,
       ck: Math.round(this.clock * 1000), pn: Math.round(this.power.next * 1000),
     };
+    if (this.mode !== 'duel') o.md = this.mode;
+    if (this.mode === 'brawl') {
+      const n = Math.max(this.kills.length, this.deaths.length);
+      o.k = Array.from({ length: n }, (_, i) => this.kills[i] | 0); o.dd = Array.from({ length: n }, (_, i) => this.deaths[i] | 0); o.fl = this.fragLimit;
+    }
+    if (this.mode === 'team') o.al = this.aliveN.slice();
+    return o;
   }
   /** Guest: adopt the host's state. Returns a list of changes for UI/audio. */
   apply(s) {
@@ -172,6 +250,10 @@ export class DuelRules {
     if (pu !== this.power.up) { this.power.up = pu; ch.push(pu ? 'power_up' : 'power_gone'); }
     if (RULES.POWER_KINDS.includes(s.pk)) this.power.kind = s.pk;
     if (Number.isFinite(+s.pn)) this.power.next = +s.pn / 1000;
+    if (Array.isArray(s.k)) this.kills = s.k.slice(0, 16).map((x) => x | 0);
+    if (Array.isArray(s.dd)) this.deaths = s.dd.slice(0, 16).map((x) => x | 0);
+    if ([5, 10, 15].includes(+s.fl)) this.fragLimit = +s.fl;
+    if (Array.isArray(s.al)) this.aliveN = [s.al[0] | 0, s.al[1] | 0];
     return ch;
   }
 }

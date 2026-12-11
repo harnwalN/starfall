@@ -4,11 +4,14 @@
 // v2: configurable ICE (STUN default, custom TURN or a credentials URL), DIRECT/RELAY diagnostics via getStats,
 //     auto-reconnect (20 s) that keeps the match alive, build-version check, NTP-style clock sync, per-stream
 //     jitter + adaptive interpolation delay, traffic stats, and a debug latency/jitter/loss simulator.
+// v3: star topology for rooms of more than two — the host accepts up to maxPlayers-1 guests, assigns stable ids
+//     (p0 = host, p1.. = guests), relays every guest message to the others (stamped with `from`; `to` targets one
+//     player), keeps per-player clocks / pings / paths / reconnect windows, and caps relayed state rates.
 import * as THREE from 'three';
 import { SHIPS } from './ships.js';
 import {
   ClockSync, StreamTiming, LocalTiming, InterpTrack, ErrorSmoother, PoseHistory,
-  classifyStats, normalizeCode, isValidCode, parseIceJson, iceFromForm,
+  classifyStats, normalizeCode, isValidCode, parseIceJson, iceFromForm, sanitizeName,
 } from './netsync.js';
 
 const PEERJS_URL = 'https://esm.sh/peerjs@1.5.4?bundle-deps';
@@ -20,7 +23,7 @@ const SILENCE_TIMEOUT_MS = 6000;    // no data for this long (and no announced h
 const RECONNECT_WINDOW_MS = 20000;  // keep trying this long before giving up
 const REDIAL_EVERY_MS = 3000;
 const STATS_EVERY_MS = 3000;
-const STATE_INTERVAL_MS = 1000 / 30;
+const ROSTER_EVERY_MS = 2000;     // host re-broadcasts the roster (per-player ping / path) this often
 const CODE_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // no I / O
 const DEFAULT_ICE = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -28,9 +31,9 @@ const DEFAULT_ICE = [
   { urls: 'stun:stun2.l.google.com:19302' },
 ];
 const ICE_KEY = 'starfall-ice';
-export const NET_VERSION = 2;
+export const NET_VERSION = 3; // v3: star topology (host relays, player ids p0..pN)
 /** Bump on every deploy that changes gameplay or the protocol — peers on different builds refuse to play. */
-export const BUILD_VERSION = '2026.12.10-g3';
+export const BUILD_VERSION = '2026.12.10-sky2';
 
 // incoming message types that carry a sender timestamp `t` and feed a timing stream
 const STREAM_OF = { state: 'state', g_state: 'state', d_state: 'state', g_snap: 'snap', g_veh: 'veh' };
@@ -44,6 +47,7 @@ const rid = () => Math.random().toString(36).slice(2, 10) + Math.random().toStri
 
 let _peerModPromise = null;
 function loadPeerJS() {
+  if (Net.peerLib) return Promise.resolve(Net.peerLib); // test seam: an in-memory PeerJS stand-in
   if (!_peerModPromise) {
     _peerModPromise = import(/* @vite-ignore */ PEERJS_URL).catch((e) => {
       _peerModPromise = null;
@@ -79,10 +83,43 @@ function parseNetSim() {
   } catch (_) { return {}; }
 }
 
+/** Per-peer connection state. Guest: one Link to the host (id 'p0'). Host: one Link per guest (ids 'p1'..). */
+class Link {
+  constructor(id) {
+    this.id = id;
+    this.conn = null;
+    this.sid = null;
+    this.hello = null;
+    this.clock = new ClockSync();
+    this.path = null;
+    this.state = 'connecting';   // connecting | open | reconnecting | gone
+    this.lastRecv = 0;
+    this.holdUntil = 0;
+    this.lastPing = -Infinity;
+    this.pingBurst = 0;
+    this.pingSeq = 0;
+    this.lastStats = -Infinity;
+    this.deadline = 0;
+    this.left = false;
+    this.kicked = false;
+    this.reconnects = 0;
+    this.simQueueT = 0;
+    this.relayT = Object.create(null);
+    this.lostReason = '';
+    this.mismatch = null;
+    this.bytesIn = 0; this.bytesOut = 0;
+    this._iceDisc = null;
+  }
+  get open() { return this.state === 'open' && !!this.conn && !!this.conn.open; }
+  get ping() { return Math.round(this.clock.rtt || 0); }
+}
+
 export class Net extends EventTarget {
   /** Debug knobs (also settable from the console / tests): one-way receive latency (ms), +random jitter (ms),
    *  loss (0..1, only state/snapshot types), build override (tests the version check). URL: ?netsim=120,30,0.02 */
   static debug = Object.assign({ latency: 0, jitter: 0, loss: 0, build: null }, parseNetSim());
+  /** Tests only: { Peer } replacement for the PeerJS module. */
+  static peerLib = null;
 
   /** 'ABCD-12' style room code. */
   static makeCode() {
@@ -97,6 +134,8 @@ export class Net extends EventTarget {
   static isValidCode(code) { return isValidCode(code); }
   static peerId(code) { return ID_PREFIX + Net.normalizeCode(code).toLowerCase(); }
   static get build() { return Net.debug.build || BUILD_VERSION; }
+  /** State send rate for a room of n players: 30 Hz up to 3, 20 Hz up to 6, 15 Hz above. */
+  static stateHzFor(n) { return n <= 3 ? 30 : n <= 6 ? 20 : 15; }
 
   // ------------------------------------------------------------ ICE settings (persisted in localStorage)
   /** {mode:'default'|'custom'|'url', urls, username, credential, json, fetchUrl, forceRelay} */
@@ -155,58 +194,104 @@ export class Net extends EventTarget {
     return 'STUN ONLY (DEFAULT)';
   }
 
-  /** opts.hello = {name, ship, ...} — sent automatically when the channel opens (and again after a reconnect). */
+  /** opts.hello = {name, ship, ...} — sent automatically when a link opens (and again after a reconnect).
+   *  opts.maxPlayers = room size including the host (host only; guests learn it from the host). */
   constructor(opts = {}) {
     super();
     this.hello = opts.hello || null;
     this.autoReconnect = opts.autoReconnect !== false;
+    this.maxPlayers = Math.max(2, Math.min(16, opts.maxPlayers | 0 || 2));
     this.isHost = false;
-    this.connected = false;
-    this.state = 'idle';        // idle | waiting | connecting | open | reconnecting | closed
-    this.ping = 0;              // ms, smoothed RTT (kept for compatibility; = clock.rtt)
+    this.myId = null;           // 'p0' = host, 'p1'.. = guests (assigned by the host)
+    this.links = new Map();     // host: guest id -> Link; guest: 'p0' -> Link (the host)
+    this.roster = [];           // [{id, name, st, ping, path, host}] (guest: from the host; host: built locally)
+    this.banned = new Set();    // host: session ids that may not come back (kicked / wrong build)
+    this._state = 'idle';       // idle | waiting | connecting | open | reconnecting | closed
     this.code = null;
-    this.remoteHello = null;
     this.peer = null;
-    this.conn = null;
     this.sid = rid();           // this session's identity (lets the host recognise a re-joining guest)
-    this.remoteSid = null;
-    this.clock = new ClockSync();
     this.streams = new Map();
-    this.path = null;           // {type:'DIRECT'|'RELAY', local, remote, proto}
     this.iceInfo = null;        // {mode, label}
     this.versionMismatch = null;
     this.reconnects = 0;
     this.reconnectDeadline = 0;
     this.lastLostReason = '';
-    this.stats = { inBps: 0, outBps: 0, inPps: 0, outPps: 0, totIn: 0, totOut: 0, byType: {} };
+    this.stats = { inBps: 0, outBps: 0, inPps: 0, outPps: 0, totIn: 0, totOut: 0, byType: {}, relayed: 0, relayDropped: 0 };
     this._win = { t: now(), inB: 0, outB: 0, inP: 0, outP: 0, types: {} };
-    this._lastRecv = 0;
-    this._lastStateSend = -Infinity;
     this._timer = null;
     this._lastTick = 0;
-    this._lastPing = -Infinity;
-    this._lastStats = -Infinity;
     this._lastDial = -Infinity;
-    this._pingBurst = 0;
-    this._remoteHoldUntil = 0;
-    this._remoteLeft = false;
+    this._lastRosterPush = 0;
     this._disposed = false;
-    this._pingSeq = 0;
-    this._simQueueT = 0;
     this._pendingConn = null;
     this._iceSeen = new Set();
-    this._onPageHide = () => { try { if (this.connected) this.conn.send({ type: 'bye', payload: {} }); } catch (_) {} };
+    this._clock0 = new ClockSync();
+    this._onPageHide = () => { for (const L of this.links.values()) { try { if (L.open) L.conn.send({ type: 'bye', payload: {} }); } catch (_) {} } };
     if (typeof window !== 'undefined') window.addEventListener('pagehide', this._onPageHide);
   }
 
-  /** StreamTiming for 'state' (ships/soldiers 30 Hz), 'snap' (host snapshots 15 Hz) or 'veh' (vehicle occupant 20 Hz). */
-  timing(name) {
-    let t = this.streams.get(name);
-    if (!t) { t = new StreamTiming(this.clock, STREAM_INTERVAL[name] || 33); this.streams.set(name, t); }
+  // ------------------------------------------------------------ compatibility views (2-player code reads these)
+  /** The link that 2-player code talks about: guest -> host link; host -> lowest-numbered guest. */
+  get primary() {
+    if (!this.isHost) return this.links.get('p0') || null;
+    let best = null;
+    for (const L of this.links.values()) if (!best || idNum(L.id) < idNum(best.id)) best = L;
+    return best;
+  }
+  get state() {
+    if (!this.isHost || this._state !== 'open') return this._state;
+    const p = this.primary;
+    return this.legacy && p && p.state === 'reconnecting' ? 'reconnecting' : 'open';
+  }
+  set state(v) { this._state = v; }
+  get connected() { return this._state === 'open' && (this.isHost || !!(this.links.get('p0') && this.links.get('p0').open)); }
+  get conn() { const p = this.primary; return p ? p.conn : null; }
+  get clock() { const p = this.primary; return p ? p.clock : this._clock0; }
+  get ping() { const p = this.primary; return p ? p.ping : 0; }
+  get path() { const p = this.primary; return p ? p.path : null; }
+  get remoteHello() { const p = this.primary; return p ? p.hello : null; }
+  get remoteSid() { const p = this.primary; return p ? p.sid : null; }
+  /** Room of two (starfighter / ground today): the host also gets the old single-peer events. */
+  get legacy() { return this.maxPlayers <= 2; }
+  /** Players in the room right now (host + guests, including guests that are reconnecting). */
+  get playerCount() { return this.isHost ? 1 + this.links.size : Math.max(2, this.roster.length); }
+  /** Per-sender state rate for the current room size. */
+  stateHz() { return Net.stateHzFor(this.playerCount); }
+  stateInterval() { return 1000 / this.stateHz(); }
+  setMaxPlayers(n) { this.maxPlayers = Math.max(2, Math.min(16, n | 0)); if (this.isHost) this._rosterChanged(); }
+
+  /** StreamTiming for 'state' (ships/soldiers/pilots), 'snap' (host snapshots 15 Hz) or 'veh' (vehicle occupant 20 Hz)
+   *  of one sender. from = player id; default = the primary peer (2-player code). */
+  timing(name, from) {
+    if (from === undefined || from === null) from = this.isHost ? (this.primary ? this.primary.id : 'p1') : 'p0';
+    const key = name + '|' + from;
+    let t = this.streams.get(key);
+    if (!t) {
+      // direct link -> clock-synced; a guest's view of another guest (relayed via the host) -> empirical mapping
+      const direct = this.isHost || from === 'p0';
+      const clock = direct ? this._clockOf(from) : null;
+      t = new StreamTiming(clock, STREAM_INTERVAL[name] || 33);
+      this.streams.set(key, t);
+    }
     return t;
   }
-  /** Remote clock reading now (ms) — for converting timestamps. */
+  _clockOf(id) {
+    const net = this;
+    return {
+      get ready() { const L = net.links.get(id); return !!L && L.clock.ready; },
+      get offset() { const L = net.links.get(id); return L ? L.clock.offset : 0; },
+      get oneWay() { const L = net.links.get(id); return L ? L.clock.oneWay : 0; },
+    };
+  }
+  /** Remote clock reading now (ms) — for converting timestamps (primary peer). */
   remoteNow(t = now()) { return this.clock.toRemote(t); }
+  pingOf(id) { if (id === this.myId) return 0; const L = this.isHost ? this.links.get(id) : null; if (L) return L.ping; const r = this.roster.find((x) => x.id === id); return r ? r.ping : null; }
+  pathOf(id) { const L = this.isHost ? this.links.get(id) : (id === 'p0' ? this.links.get('p0') : null); if (L) return L.path ? L.path.type : null; const r = this.roster.find((x) => x.id === id); return r ? r.path : null; }
+  /** Everyone in the room: [{id, name, host, me, st, ping, path}] sorted by id. */
+  players() {
+    const list = this.isHost ? this._buildRoster() : this.roster.slice();
+    return list.map((r) => ({ ...r, me: r.id === this.myId })).sort((a, b) => idNum(a.id) - idNum(b.id));
+  }
 
   async _rtcConfig() {
     let info;
@@ -221,13 +306,15 @@ export class Net extends EventTarget {
   }
 
   // ------------------------------------------------------------------------ host
-  /** Host a room. Resolves when a guest's DataChannel is open. Rejects (err.code 'ID_TAKEN') if the code is in use. */
+  /** Host a room. Resolves once the room is registered with the broker (guests then join one by one:
+   *  'peerjoin' / 'peerdrop' / 'peerreconnected' / 'peerleft' / 'roster' events). Rejects (err.code 'ID_TAKEN') if the code is in use. */
   async host(code) {
     if (this.peer) throw netError('Net already in use — create a new Net instance.', 'BUSY');
     code = Net.normalizeCode(code || Net.makeCode());
     this.code = code;
     this.isHost = true;
-    this.state = 'waiting';
+    this.myId = 'p0';
+    this._state = 'waiting';
     const [{ Peer }, config] = await Promise.all([loadPeerJS(), this._rtcConfig()]);
     if (this._disposed) throw netError('Cancelled.', 'CANCELLED');
     this._Peer = Peer; this._config = config;
@@ -238,35 +325,33 @@ export class Net extends EventTarget {
         if (settled) return;
         settled = true;
         clearTimeout(regTimer);
+        this._hostFail = null;
         this._destroyPeer();
-        this.state = 'closed';
+        this._state = 'closed';
         reject(err);
       };
-      const peer = this._makeHostPeer(code);
       const regTimer = setTimeout(() => fail(netError(MSG.network, 'TIMEOUT')), CONNECT_TIMEOUT_MS);
+      this._hostFail = (err) => {
+        if (settled) return false;
+        const t = err?.type;
+        if (t === 'unavailable-id') fail(netError(`Room code ${code} is already in use — try another code.`, 'ID_TAKEN', err));
+        else if (t === 'network' || t === 'server-error' || t === 'socket-error' || t === 'socket-closed') fail(netError(MSG.network, 'NETWORK', err));
+        else if (t === 'browser-incompatible') fail(netError('This browser does not support WebRTC.', 'UNSUPPORTED', err));
+        else fail(netError('Network error: ' + (err?.message || t || err), t || 'ERROR', err));
+        return true;
+      };
+      const peer = this._makeHostPeer(code);
       peer.on('open', () => {
         clearTimeout(regTimer);
-        if (!settled) this.dispatchEvent(new CustomEvent('hosting', { detail: { code } }));
-      });
-      this._hostFirst = (conn) => { // first guest's channel opened
         if (settled) return;
         settled = true;
-        this.conn = conn;
-        this._attach(conn);
-        this._onOpen(false);
+        this._hostFail = null;
+        this._state = 'open';
+        this._startTimer();
+        this._rosterChanged();
+        this.dispatchEvent(new CustomEvent('hosting', { detail: { code } }));
         resolve();
-      };
-      this._hostFail = (err) => {
-        if (!settled) {
-          const t = err?.type;
-          if (t === 'unavailable-id') fail(netError(`Room code ${code} is already in use — try another code.`, 'ID_TAKEN', err));
-          else if (t === 'network' || t === 'server-error' || t === 'socket-error' || t === 'socket-closed') fail(netError(MSG.network, 'NETWORK', err));
-          else if (t === 'browser-incompatible') fail(netError('This browser does not support WebRTC.', 'UNSUPPORTED', err));
-          else fail(netError('Network error: ' + (err?.message || t || err), t || 'ERROR', err));
-          return true;
-        }
-        return false;
-      };
+      });
     });
   }
 
@@ -279,57 +364,128 @@ export class Net extends EventTarget {
       if (err?.type === 'peer-unavailable') return;
       this._emitError(err);
     });
-    peer.on('disconnected', () => { // lost the broker; the DataChannel itself can survive
+    peer.on('disconnected', () => { // lost the broker; the DataChannels themselves survive
       if (!this._disposed && !peer.destroyed) setTimeout(() => { try { if (!peer.destroyed && peer.disconnected) peer.reconnect(); } catch (_) {} }, 500);
     });
     return peer;
   }
 
+  _freeId() { for (let i = 1; ; i++) if (!this.links.has('p' + i)) return 'p' + i; }
+  _findBySid(sid) { if (!sid) return null; for (const L of this.links.values()) if (L.sid === sid) return L; return null; }
+
+  _refuse(conn, type, payload = {}) {
+    conn.on('open', () => { try { conn.send({ type, payload: { build: Net.build, ...payload } }); } catch (_) {} setTimeout(() => { try { conn.close(); } catch (_) {} }, 400); });
+  }
+
   _onIncoming(conn) {
-    const sid = conn.metadata && conn.metadata.sid;
-    if (this.state === 'waiting') {
-      // first guest (or the same guest retrying before its first attempt opened — take the newer one)
-      if (this._pendingConn && this._pendingConn !== conn) { try { this._pendingConn.close(); } catch (_) {} }
-      this._pendingConn = conn;
-      conn.on('open', () => {
-        if (this.state !== 'waiting' || conn !== this._pendingConn) return;
-        this._pendingConn = null;
-        this.remoteSid = sid || null;
-        if (this._hostFirst) this._hostFirst(conn);
-      });
-      conn.on('error', () => { if (conn === this._pendingConn) this._pendingConn = null; });
-      conn.on('close', () => { if (conn === this._pendingConn) this._pendingConn = null; });
-      return;
-    }
-    const rejoin = (this.state === 'reconnecting' || this.state === 'open') && sid && sid === this.remoteSid;
-    if (rejoin) {
-      conn.on('open', () => {
-        if (this._disposed || this.state === 'closed') { try { conn.close(); } catch (_) {} return; }
-        const old = this.conn;
-        this.conn = conn;
+    const md = conn.metadata || {};
+    const sid = typeof md.sid === 'string' ? md.sid.slice(0, 40) : null;
+    if (this._state === 'closed' || this._disposed) { try { conn.close(); } catch (_) {} return; }
+    if (sid && this.banned.has(sid)) { this._refuse(conn, md.b && md.b !== Net.build ? 'full' : 'kicked'); return; }
+    if (md.b && md.b !== Net.build) { this._refuse(conn, 'full'); return; }
+    if (!this._findBySid(sid) && this.links.size >= this.maxPlayers - 1) { this._refuse(conn, 'full'); return; }
+    conn.on('open', () => {
+      if (this._disposed || this._state === 'closed') { try { conn.close(); } catch (_) {} return; }
+      let L = this._findBySid(sid);
+      if (!L) {
+        if (this.links.size >= this.maxPlayers - 1) { try { conn.send({ type: 'full', payload: { build: Net.build } }); } catch (_) {} setTimeout(() => { try { conn.close(); } catch (_) {} }, 400); return; }
+        L = new Link(this._freeId());
+        L.sid = sid || rid();
+        this.links.set(L.id, L);
+        this._linkOpen(L, conn, false);
+      } else {
+        const old = L.conn;
+        L.conn = conn;
         if (old && old !== conn) { try { old.close(); } catch (_) {} }
-        this._attach(conn);
-        this._onOpen(true);
-      });
-      return;
+        this._linkOpen(L, conn, L.state === 'reconnecting' || L.state === 'open');
+      }
+    });
+  }
+
+  /** Host: a guest link (new or re-dialled) is open. */
+  _linkOpen(L, conn, isRe) {
+    const wasDown = L.state === 'reconnecting';
+    L.conn = conn;
+    L.state = 'open'; L.left = false; L.lastRecv = now(); L.holdUntil = 0; L.pingBurst = 5;
+    L.lastStats = now() - STATS_EVERY_MS + 800;
+    this._attach(L, conn);
+    this._sendRaw(L, { type: 'welcome', payload: { id: L.id, max: this.maxPlayers } });
+    if (this.hello) this._sendRaw(L, { type: 'hello', payload: { ...this.hello, version: NET_VERSION, build: Net.build, sid: this.sid } });
+    this._sendPing(L);
+    this._startTimer();
+    if (isRe) {
+      if (wasDown) L.reconnects++;
+      this.reconnects++;
+      this.dispatchEvent(new CustomEvent('peerreconnected', { detail: { id: L.id, name: this._nameOf(L) } }));
+      if (this.legacy && L === this.primary) this.dispatchEvent(new CustomEvent('reconnected', { detail: { isHost: true, code: this.code } }));
+    } else {
+      this.dispatchEvent(new CustomEvent('peerjoin', { detail: { id: L.id } }));
+      if (this.legacy) this.dispatchEvent(new CustomEvent('connected', { detail: { isHost: true, code: this.code } }));
     }
-    // somebody else: the room is full
-    conn.on('open', () => { try { conn.send({ type: 'full', payload: { build: Net.build } }); } catch (_) {} setTimeout(() => { try { conn.close(); } catch (_) {} }, 400); });
+    this._rosterChanged();
+  }
+
+  /** Host: remove a player from the room (they are told and may not re-join this room). */
+  kick(id) {
+    if (!this.isHost) return false;
+    const L = this.links.get(id);
+    if (!L) return false;
+    L.kicked = true;
+    this.banned.add(L.sid);
+    try { if (L.open) L.conn.send({ type: 'kicked', payload: {} }); } catch (_) {}
+    const c = L.conn;
+    setTimeout(() => { try { c && c.close(); } catch (_) {} }, 300);
+    this._removeLink(L, 'kicked');
+    return true;
+  }
+
+  _nameOf(L) { return (L.hello && sanitizeName(L.hello.name, L.id.toUpperCase())) || L.id.toUpperCase(); }
+
+  _buildRoster() {
+    const out = [{ id: 'p0', name: sanitizeName(this.hello && this.hello.name, 'HOST'), host: true, st: 'open', ping: 0, path: null }];
+    for (const L of this.links.values()) out.push({ id: L.id, name: this._nameOf(L), host: false, st: L.state, ping: L.ping, path: L.path ? L.path.type : null, mm: L.mismatch ? 1 : 0 });
+    return out.sort((a, b) => idNum(a.id) - idNum(b.id));
+  }
+
+  _rosterChanged() {
+    if (!this.isHost) return;
+    this.roster = this._buildRoster();
+    this._lastRosterPush = now();
+    const msg = { type: 'roster', payload: { players: this.roster, max: this.maxPlayers } };
+    for (const L of this.links.values()) if (L.open) this._sendRaw(L, msg);
+    this.dispatchEvent(new CustomEvent('roster', { detail: { players: this.players() } }));
+  }
+
+  _removeLink(L, reason) {
+    if (!this.links.has(L.id) || this.links.get(L.id) !== L) return;
+    const wasPrimary = L === this.primary;
+    this.links.delete(L.id);
+    L.state = 'gone';
+    const c = L.conn; L.conn = null;
+    if (c && !L.kicked) { try { c.close(); } catch (_) {} }
+    for (const k of [...this.streams.keys()]) if (k.endsWith('|' + L.id)) this.streams.delete(k);
+    const name = this._nameOf(L);
+    this.dispatchEvent(new CustomEvent('peerleft', { detail: { id: L.id, name, reason, left: !!L.left, kicked: !!L.kicked } }));
+    if (this.legacy && wasPrimary) this.dispatchEvent(new CustomEvent('disconnected', { detail: { reason: L.left ? 'Opponent left the game.' : reason } }));
+    this._rosterChanged();
   }
 
   // ------------------------------------------------------------------------ join
-  /** Join a room. Resolves when the DataChannel is open; rejects with a readable Error (err.code NOT_FOUND / NAT / NETWORK / FULL / TIMEOUT). */
+  /** Join a room. Resolves when the host has assigned us a player id; rejects with a readable Error
+   *  (err.code NOT_FOUND / NAT / NETWORK / FULL / KICKED / TIMEOUT). */
   async join(code) {
     if (this.peer) throw netError('Net already in use — create a new Net instance.', 'BUSY');
     code = Net.normalizeCode(code);
     if (!Net.isValidCode(code)) throw netError(`"${code}" is not a valid room code (looks like ABCD-12).`, 'BAD_CODE');
     this.code = code;
     this.isHost = false;
-    this.state = 'connecting';
+    this._state = 'connecting';
     const [{ Peer }, config] = await Promise.all([loadPeerJS(), this._rtcConfig()]);
     if (this._disposed) throw netError('Cancelled.', 'CANCELLED');
     this._Peer = Peer; this._config = config;
     this._iceSeen.clear();
+    const HL = new Link('p0');
+    this.links.set('p0', HL);
 
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -338,11 +494,20 @@ export class Net extends EventTarget {
       const fail = (err) => {
         if (settled) return;
         settled = true;
+        this._joinDone = null;
         clearTimeout(timer);
         clearTimeout(retryTimer);
+        this._stopTimer();
         this._destroyPeer();
-        this.state = 'closed';
+        this._state = 'closed';
         reject(err);
+      };
+      this._joinDone = () => {
+        if (settled) return;
+        settled = true;
+        this._joinDone = null;
+        clearTimeout(timer); clearTimeout(retryTimer);
+        resolve();
       };
       const timer = setTimeout(() => {
         const reached = this._iceSeen.has('checking') || this._iceSeen.has('failed') || this._iceSeen.has('disconnected');
@@ -354,29 +519,28 @@ export class Net extends EventTarget {
       const attempt = (n) => {
         if (settled) return;
         const conn = this._dial();
-        const stale = () => conn !== this._pendingConn;
+        const mine = () => conn === this._pendingConn || conn === HL.conn;
         conn.on('open', () => {
-          if (settled || stale()) return;
-          settled = true;
-          clearTimeout(timer); clearTimeout(retryTimer);
+          if (settled || conn !== this._pendingConn) return;
+          clearTimeout(retryTimer);
           this._pendingConn = null;
-          this.conn = conn;
-          this._attach(conn);
-          this._onOpen(false);
-          resolve();
+          HL.conn = conn;
+          this._attach(HL, conn);
+          this._guestOpen(false);
         });
         conn.on('data', (m) => {
-          if (settled || stale() || !m) return;
-          if (m.type === 'full') fail(netError(m.payload && m.payload.build && m.payload.build !== Net.build ? MSG.version : 'That game is already full.', 'FULL'));
+          if (settled || !mine() || !m) return;
+          if (m.type === 'full') fail(netError(m.payload && m.payload.build && m.payload.build !== Net.build ? MSG.version : 'That game is full.', 'FULL'));
+          else if (m.type === 'kicked') fail(netError('The host removed you from that room.', 'KICKED'));
         });
         conn.on('error', (e) => {
-          if (stale() || settled) return;
+          if (!mine() || settled) return;
           if (this._iceSeen.has('failed')) fail(netError(MSG.nat, 'NAT', e));
           else fail(netError('Connection failed: ' + (e?.message || e), 'CONN', e));
         });
-        conn.on('close', () => { if (stale() || settled) return; fail(netError(this._iceSeen.has('failed') ? MSG.nat : 'The host closed the connection.', this._iceSeen.has('failed') ? 'NAT' : 'CLOSED')); });
+        conn.on('close', () => { if (!mine() || settled) return; fail(netError(this._iceSeen.has('failed') ? MSG.nat : 'The host closed the connection.', this._iceSeen.has('failed') ? 'NAT' : 'CLOSED')); });
         // ICE negotiation occasionally stalls on the first try — retry once before the overall timeout.
-        if (n === 0) retryTimer = setTimeout(() => attempt(1), 7000);
+        if (n === 0) retryTimer = setTimeout(() => { if (!HL.conn) attempt(1); }, 7000);
       };
       peer.on('open', () => { brokerOk = true; attempt(0); });
       peer.on('error', (err) => {
@@ -386,9 +550,7 @@ export class Net extends EventTarget {
           else if (t === 'network' || t === 'server-error' || t === 'socket-error' || t === 'socket-closed') fail(netError(MSG.network, 'NETWORK', err));
           else if (t === 'browser-incompatible') fail(netError('This browser does not support WebRTC.', 'UNSUPPORTED', err));
           else fail(netError('Network error: ' + (err?.message || t || err), t || 'ERROR', err));
-        } else if (t !== 'peer-unavailable' || this.state !== 'reconnecting') {
-          if (t !== 'peer-unavailable') this._emitError(err);
-        }
+        } else if (t !== 'peer-unavailable') this._emitError(err);
       });
       peer.on('disconnected', () => {
         if (!this._disposed && !peer.destroyed) setTimeout(() => { try { if (!peer.destroyed && peer.disconnected) peer.reconnect(); } catch (_) {} }, 500);
@@ -407,21 +569,46 @@ export class Net extends EventTarget {
     return conn;
   }
 
+  /** Guest: the channel to the host is open (first time or after a reconnect). */
+  _guestOpen(isReconnect) {
+    const L = this.links.get('p0');
+    this._state = 'open';
+    L.state = 'open'; L.left = false; L.lastRecv = now(); L.holdUntil = 0; L.pingBurst = 5;
+    L.lastStats = now() - STATS_EVERY_MS + 800;
+    this._startTimer();
+    if (this.hello) this._sendRaw(L, { type: 'hello', payload: { ...this.hello, version: NET_VERSION, build: Net.build, sid: this.sid } });
+    this._sendPing(L);
+    if (isReconnect) { this.reconnects++; L.reconnects++; }
+    this.dispatchEvent(new CustomEvent(isReconnect ? 'reconnected' : 'connected', { detail: { isHost: false, code: this.code } }));
+  }
+
   // ------------------------------------------------------------------------ sending
-  /** Send {type, payload} over the reliable JSON channel. Returns false if not connected. */
-  send(type, payload = {}) {
-    const c = this.conn;
-    if (!this.connected || !c || !c.open) return false;
-    const msg = { type, payload };
-    try { c.send(msg); } catch (e) { this._emitError(e); return false; }
-    this._count(false, type, msg);
+  /** Send {type, payload}. to = a player id for a targeted message (guests' messages travel via the host);
+   *  no `to` = everyone else in the room. Returns false if nothing could be sent. */
+  send(type, payload = {}, to) {
+    if (this._state !== 'open') return false;
+    if (this.isHost) {
+      const msg = { type, payload, from: 'p0' };
+      if (to) { const L = this.links.get(to); return !!(L && L.open && this._sendRaw(L, msg)); }
+      let any = false;
+      for (const L of this.links.values()) if (L.open) any = this._sendRaw(L, msg) || any;
+      return any;
+    }
+    const L = this.links.get('p0');
+    if (!L || !L.open) return false;
+    return this._sendRaw(L, to ? { type, payload, to } : { type, payload });
+  }
+
+  _sendRaw(L, msg) {
+    try { L.conn.send(msg); } catch (e) { this._emitError(e); return false; }
+    this._count(false, msg.type, msg, L);
     return true;
   }
 
-  /** Pack a ship into the compact 'state' message and send it, self-throttled to 30 Hz. Returns true if sent. */
+  /** Pack a ship into the compact 'state' message and send it, self-throttled to the room's state rate. Returns true if sent. */
   sendState(ship, extras = {}, force = false) {
     const t = now();
-    if (!force && t - this._lastStateSend < STATE_INTERVAL_MS - 1) return false;
+    if (!force && t - (this._lastStateSend ?? -Infinity) < this.stateInterval() - 1) return false;
     if (!this.connected) return false;
     this._lastStateSend = t;
     return this.send('state', Net.packState(ship, extras, t));
@@ -451,136 +638,194 @@ export class Net extends EventTarget {
     return s;
   }
 
-  /** Tell the other side we are about to block (world build / shader compile) so it doesn't treat our silence as a drop.
+  /** Tell everyone we are about to block (world build / shader compile) so our silence isn't treated as a drop.
    *  ms = 0 releases the hold. */
-  announceHold(ms) { this.send('hold', { ms: Math.max(0, Math.min(60000, ms | 0)) }); }
+  announceHold(ms) {
+    const msg = { type: 'hold', payload: { ms: Math.max(0, Math.min(60000, ms | 0)) } };
+    for (const L of this.links.values()) if (L.open) this._sendRaw(L, msg);
+  }
 
-  /** Debug: break the data channel as if the network dropped (both sides then auto-reconnect). */
-  debugDrop() {
-    const c = this.conn;
-    if (!c) return false;
-    try { if (c.dataChannel) c.dataChannel.close(); else c.close(); } catch (_) { try { c.close(); } catch (__) {} }
-    return true;
+  /** Debug: break a data channel as if the network dropped (both sides then auto-reconnect). Host: id = which guest (default all). */
+  debugDrop(id) {
+    let n = 0;
+    for (const L of this.links.values()) {
+      if (id && L.id !== id) continue;
+      const c = L.conn;
+      if (!c) continue;
+      try { if (c.dataChannel) c.dataChannel.close(); else c.close(); } catch (_) { try { c.close(); } catch (__) {} }
+      n++;
+    }
+    return n > 0;
   }
 
   /** Snapshot of link quality for the net graph. */
   netStats() {
-    const st = this.streams.get('state'), sn = this.streams.get('snap');
+    const P = this.primary;
+    const from = this.isHost ? (P ? P.id : 'p1') : 'p0';
+    const st = this.streams.get('state|' + from), sn = this.streams.get('snap|p0');
+    const clock = P ? P.clock : this._clock0;
+    const peers = [];
+    for (const L of this.links.values()) peers.push({ id: L.id, name: this._nameOf(L), ping: L.ping, path: L.path ? L.path.type : null, state: L.state, inBps: L.inBps || 0, outBps: L.outBps || 0 });
     return {
-      ping: Math.round(this.clock.rtt || this.ping || 0), rttVar: Math.round(this.clock.rttVar || 0),
+      ping: Math.round(clock.rtt || 0), rttVar: Math.round(clock.rttVar || 0),
       jitter: Math.round(((st && st.jitter) || (sn && sn.jitter) || 0) * 10) / 10,
       inPps: this.stats.inPps, outPps: this.stats.outPps, inBps: this.stats.inBps, outBps: this.stats.outBps,
       delay: Math.round((st && st.packets ? st.delay : sn ? sn.delay : 0) || 0), snapDelay: sn ? Math.round(sn.delay) : null,
-      path: this.path ? this.path.type : null, pathDetail: this.path, offset: Math.round(this.clock.offset), synced: this.clock.ready,
+      path: P && P.path ? P.path.type : null, pathDetail: P ? P.path : null, offset: Math.round(clock.offset), synced: clock.ready,
       state: this.state, reconnects: this.reconnects, byType: this.stats.byType, ice: this.iceInfo ? this.iceInfo.label : Net.iceLabel(),
       underruns: st ? st.underruns : 0,
+      players: this.playerCount, max: this.maxPlayers, stateHz: this.stateHz(), peers, myId: this.myId, isHost: this.isHost,
+      relayed: this.stats.relayed, relayDropped: this.stats.relayDropped,
     };
   }
 
-  /** Close the connection and destroy the peer. Safe to call multiple times. */
+  /** Close every connection and destroy the peer. Safe to call multiple times. */
   dispose() {
     if (this._disposed) return;
-    const wasOpen = this.connected && this.conn && this.conn.open;
-    if (wasOpen) { try { this.conn.send({ type: 'bye', payload: {} }); } catch (_) {} }
+    const open = [...this.links.values()].filter((L) => L.open);
+    for (const L of open) { try { L.conn.send({ type: 'bye', payload: {} }); } catch (_) {} }
     this._disposed = true;
     this._stopTimer();
-    this.connected = false;
-    this.state = 'closed';
+    this._state = 'closed';
     if (typeof window !== 'undefined') window.removeEventListener('pagehide', this._onPageHide);
     // give the 'bye' a moment to leave before tearing the transport down
-    if (wasOpen) { const c = this.conn, p = this.peer; this.conn = null; this.peer = null; setTimeout(() => { try { c.close(); } catch (_) {} try { p && !p.destroyed && p.destroy(); } catch (_) {} }, 120); }
-    else this._destroyPeer();
+    if (open.length) {
+      const cs = open.map((L) => L.conn), p = this.peer;
+      for (const L of this.links.values()) L.conn = null;
+      this.peer = null;
+      setTimeout(() => { for (const c of cs) { try { c.close(); } catch (_) {} } try { p && !p.destroyed && p.destroy(); } catch (_) {} }, 120);
+    } else this._destroyPeer();
   }
 
   // ---------------------------------------------------------------- internals
-  _attach(conn) {
-    conn.on('data', (m) => { if (conn === this.conn) this._onRaw(m); });
-    conn.on('close', () => { if (conn === this.conn) this._onLost(this._remoteLeft ? 'Opponent left the game.' : 'Connection closed.'); });
-    conn.on('error', (e) => { if (conn !== this.conn) return; this._emitError(e); this._onLost('Connection error: ' + (e?.message || e)); });
+  _attach(L, conn) {
+    conn.on('data', (m) => { if (conn === L.conn) this._onRaw(L, m); });
+    conn.on('close', () => { if (conn === L.conn) this._linkLost(L, L.left ? 'left' : 'Connection closed.', L.left); });
+    conn.on('error', (e) => { if (conn !== L.conn) return; this._emitError(e); this._linkLost(L, 'Connection error: ' + (e?.message || e)); });
     const pc = conn.peerConnection;
     if (pc && pc.addEventListener) {
-      let discTimer = null;
       pc.addEventListener('iceconnectionstatechange', () => {
-        if (conn !== this.conn) return;
+        if (conn !== L.conn) return;
         const s = pc.iceConnectionState;
-        if (s === 'failed' || s === 'closed') this._onLost('Network path failed.');
-        else if (s === 'disconnected') { clearTimeout(discTimer); discTimer = setTimeout(() => { if (conn === this.conn && pc.iceConnectionState === 'disconnected') this._onLost('Network path lost.'); }, 4000); }
-        else clearTimeout(discTimer);
+        if (s === 'failed' || s === 'closed') this._linkLost(L, 'Network path failed.');
+        else if (s === 'disconnected') { clearTimeout(L._iceDisc); L._iceDisc = setTimeout(() => { if (conn === L.conn && pc.iceConnectionState === 'disconnected') this._linkLost(L, 'Network path lost.'); }, 4000); }
+        else clearTimeout(L._iceDisc);
       });
     }
   }
 
-  _onOpen(isReconnect) {
-    this.state = 'open';
-    this.connected = true;
-    this._remoteLeft = false;
-    this._lastRecv = now();
-    this._remoteHoldUntil = 0;
-    this._startTimer();
-    if (this.hello) this.send('hello', { ...this.hello, version: NET_VERSION, build: Net.build, sid: this.sid });
-    this._pingBurst = 5;
-    this._sendPing();
-    this._lastStats = now() - STATS_EVERY_MS + 800; // probe the ICE path shortly after opening
-    this.dispatchEvent(new CustomEvent(isReconnect ? 'reconnected' : 'connected', { detail: { isHost: this.isHost, code: this.code } }));
-  }
-
   /** Raw incoming message — passes through the debug latency/jitter/loss simulator when enabled. */
-  _onRaw(m) {
+  _onRaw(L, m) {
     const D = Net.debug;
-    if (!(D.latency > 0 || D.jitter > 0 || D.loss > 0)) { this._onData(m); return; }
+    if (!(D.latency > 0 || D.jitter > 0 || D.loss > 0)) { this._onData(L, m); return; }
     const type = m && m.type;
     if (D.loss > 0 && LOSSY.has(type) && Math.random() < D.loss) return;
     const t = now();
     // reliable ordered channel: random extra delay but never overtaking (head-of-line blocking)
-    const at = Math.max(this._simQueueT, t + (D.latency || 0) + Math.random() * (D.jitter || 0));
-    this._simQueueT = at;
-    const conn = this.conn;
-    setTimeout(() => { if (conn === this.conn && !this._disposed) this._onData(m); }, at - t);
+    const at = Math.max(L.simQueueT, t + (D.latency || 0) + Math.random() * (D.jitter || 0));
+    L.simQueueT = at;
+    const conn = L.conn;
+    setTimeout(() => { if (conn === L.conn && !this._disposed) this._onData(L, m); }, at - t);
   }
 
-  _onData(m) {
+  _onData(L, m) {
     const t = now();
-    this._lastRecv = t;
+    L.lastRecv = t;
     if (!m || typeof m !== 'object' || typeof m.type !== 'string') return;
-    this._count(true, m.type, m);
+    this._count(true, m.type, m, L);
     const p = m.payload;
     switch (m.type) {
       case 'ping':
-        this.send('pong', { t: p?.t, t0: p?.t0 ?? p?.t, t1: t, t2: now() });
+        this._sendRaw(L, { type: 'pong', payload: { t: p?.t, t0: p?.t0 ?? p?.t, t1: t, t2: now() } });
         return;
       case 'pong': {
         const t0 = p?.t0 ?? p?.t;
         if (typeof t0 === 'number') {
-          if (typeof p.t1 === 'number') this.clock.addSample(t0, p.t1, typeof p.t2 === 'number' ? p.t2 : p.t1, t);
-          else { const rtt = Math.max(0, t - t0); this.clock.rtt = this.clock.rtt ? this.clock.rtt * 0.7 + rtt * 0.3 : rtt; }
-          this.ping = Math.round(this.clock.rtt);
+          if (typeof p.t1 === 'number') L.clock.addSample(t0, p.t1, typeof p.t2 === 'number' ? p.t2 : p.t1, t);
+          else { const rtt = Math.max(0, t - t0); L.clock.rtt = L.clock.rtt ? L.clock.rtt * 0.7 + rtt * 0.3 : rtt; }
         }
         return;
       }
-      case 'hold': this._remoteHoldUntil = (p && p.ms > 0) ? t + Math.min(60000, p.ms) : 0; return;
-      case 'bye': this._remoteLeft = true; this._onLost('Opponent left the game.', true); return;
-      case 'full': return;
+      case 'hold': L.holdUntil = (p && p.ms > 0) ? t + Math.min(60000, p.ms) : 0; return;
+      case 'bye': L.left = true; this._linkLost(L, this.isHost ? 'left' : 'The host left the game.', true); return;
+      case 'full':
+        if (!this.isHost && this._state !== 'closed' && !this._joinDone) this._final(p && p.build && p.build !== Net.build ? MSG.version : 'The room is full.');
+        return;
+      case 'kicked':
+        if (!this.isHost) { L.left = true; this._final('The host removed you from the room.'); }
+        return;
+      case 'welcome':
+        if (this.isHost) return;
+        this.myId = typeof p?.id === 'string' ? p.id : this.myId;
+        if (p && p.max) this.maxPlayers = Math.max(2, Math.min(16, p.max | 0));
+        this.dispatchEvent(new CustomEvent('welcome', { detail: { id: this.myId, max: this.maxPlayers } }));
+        if (this._joinDone) this._joinDone();
+        return;
+      case 'roster':
+        if (this.isHost || !p || !Array.isArray(p.players)) return;
+        this.roster = p.players.slice(0, 16).map((x) => ({ id: String(x.id), name: sanitizeName(x.name, String(x.id).toUpperCase()), host: !!x.host,
+          st: x.st === 'reconnecting' ? 'reconnecting' : 'open', ping: Number.isFinite(+x.ping) ? +x.ping : null, path: x.path === 'RELAY' ? 'RELAY' : x.path === 'DIRECT' ? 'DIRECT' : null }));
+        // our own ping/path to the host is measured here
+        for (const r of this.roster) if (r.id === 'p0') { r.ping = L.ping; r.path = L.path ? L.path.type : null; }
+        if (p.max) this.maxPlayers = Math.max(2, Math.min(16, p.max | 0));
+        this.dispatchEvent(new CustomEvent('roster', { detail: { players: this.players() } }));
+        return;
       case 'hello': {
-        this.remoteHello = p;
-        if (p && p.sid) this.remoteSid = this.remoteSid || p.sid;
+        L.hello = p;
+        if (p && p.sid && !L.sid) L.sid = String(p.sid).slice(0, 40);
         const mismatch = !p || p.version !== NET_VERSION || (p.build || null) !== Net.build;
         if (mismatch) {
-          this.versionMismatch = { local: Net.build, remote: (p && (p.build || ('v' + p.version))) || 'unknown', message: MSG.version };
-          this.dispatchEvent(new CustomEvent('version', { detail: this.versionMismatch }));
-        } else this.versionMismatch = null;
-        break;
+          const info = { local: Net.build, remote: (p && (p.build || ('v' + p.version))) || 'unknown', message: MSG.version, id: this.isHost ? L.id : 'p0' };
+          L.mismatch = info;
+          if (this.isHost) {
+            // a guest on another build: refuse it (it sees the mismatch from our hello too)
+            this.banned.add(L.sid);
+            try { L.conn.send({ type: 'full', payload: { build: Net.build } }); } catch (_) {}
+            const c = L.conn; L.kicked = true;
+            setTimeout(() => { try { c && c.close(); } catch (_) {} }, 400);
+            this.dispatchEvent(new CustomEvent('version', { detail: info }));
+            this._removeLink(L, 'version');
+            return;
+          }
+          this.versionMismatch = info;
+          this.dispatchEvent(new CustomEvent('version', { detail: info }));
+        } else { L.mismatch = null; if (!this.isHost) this.versionMismatch = null; }
+        if (this.isHost) this._rosterChanged();
+        this.dispatchEvent(new CustomEvent('message', { detail: { type: 'hello', payload: p, from: this.isHost ? L.id : 'p0' } }));
+        return;
       }
     }
+    // application message: the host stamps the sender and relays it (star topology)
+    let from;
+    if (this.isHost) {
+      from = L.id;
+      const to = typeof m.to === 'string' ? m.to : null;
+      if (to && to !== 'p0') { const T = this.links.get(to); if (T && T.open) this._relay(L, T, m); return; }
+      if (!to) for (const T of this.links.values()) if (T !== L && T.open) this._relay(L, T, m);
+    } else from = typeof m.from === 'string' ? m.from : 'p0';
     const st = STREAM_OF[m.type];
-    if (st && p && typeof p.t === 'number') this.timing(st).onPacket(p.t, t);
-    this.dispatchEvent(new CustomEvent('message', { detail: { type: m.type, payload: p } }));
+    if (st && p && typeof p.t === 'number') this.timing(st, from).onPacket(p.t, t);
+    this.dispatchEvent(new CustomEvent('message', { detail: { type: m.type, payload: p, from } }));
   }
 
-  _count(incoming, type, msg) {
+  /** Host: forward a guest's message to another guest; high-rate state streams are capped per sender. */
+  _relay(L, T, m) {
+    if (LOSSY.has(m.type)) {
+      const k = m.type + '>' + T.id, t = now();
+      const iv = m.type === 'g_veh' ? 50 : m.type === 'g_snap' ? 1000 / 15 : this.stateInterval();
+      if (t - (L.relayT[k] ?? -1e9) < iv * 0.6) { this.stats.relayDropped++; return; }
+      L.relayT[k] = t;
+    }
+    this.stats.relayed++;
+    this._sendRaw(T, { type: m.type, payload: m.payload, from: L.id });
+  }
+
+  _count(incoming, type, msg, L) {
     let n = 0;
     try { n = JSON.stringify(msg).length; } catch (_) { n = 0; }
     const w = this._win;
     if (incoming) { w.inB += n; w.inP++; this.stats.totIn += n; } else { w.outB += n; w.outP++; this.stats.totOut += n; }
+    if (L) { if (incoming) L.bytesIn += n; else L.bytesOut += n; }
     const k = (w.types[type] || (w.types[type] = { inB: 0, outB: 0, inP: 0, outP: 0 }));
     if (incoming) { k.inB += n; k.inP++; } else { k.outB += n; k.outP++; }
   }
@@ -593,10 +838,14 @@ export class Net extends EventTarget {
     const bt = {};
     for (const k in w.types) { const x = w.types[k]; bt[k] = { inBps: Math.round(x.inB / span), outBps: Math.round(x.outB / span), inPps: Math.round(x.inP / span), outPps: Math.round(x.outP / span) }; }
     this.stats.byType = bt;
+    for (const L of this.links.values()) {
+      L.inBps = Math.round((L.bytesIn - (L._bin || 0)) / span); L.outBps = Math.round((L.bytesOut - (L._bout || 0)) / span);
+      L._bin = L.bytesIn; L._bout = L.bytesOut;
+    }
     this._win = { t, inB: 0, outB: 0, inP: 0, outP: 0, types: {} };
   }
 
-  _sendPing() { this._lastPing = now(); this.send('ping', { t: this._lastPing, t0: this._lastPing, s: ++this._pingSeq }); }
+  _sendPing(L) { L.lastPing = now(); this._sendRaw(L, { type: 'ping', payload: { t: L.lastPing, t0: L.lastPing, s: ++L.pingSeq } }); }
 
   _startTimer() {
     if (this._timer) return;
@@ -607,68 +856,92 @@ export class Net extends EventTarget {
 
   _tick() {
     const t = now();
-    // our own main thread was blocked (world build, shader compile, background tab): don't blame the link
-    if (t - this._lastTick > 1200) this._lastRecv = Math.max(this._lastRecv, t - 500);
+    // our own main thread was blocked (world build, shader compile, background tab): don't blame the links
+    const stalled = t - this._lastTick > 1200;
     this._lastTick = t;
     this._rollStats(t);
-    if (this.state === 'open') {
-      if (t - this._lastRecv > SILENCE_TIMEOUT_MS && t > this._remoteHoldUntil) { this._onLost('Connection timed out.'); return; }
-      const every = this._pingBurst > 0 ? 200 : PING_INTERVAL_MS;
-      if (t - this._lastPing >= every) { if (this._pingBurst > 0) this._pingBurst--; this._sendPing(); }
-      if (t - this._lastStats >= STATS_EVERY_MS) { this._lastStats = t; this._probePath(); }
-    } else if (this.state === 'reconnecting') {
-      if (t > this.reconnectDeadline) { this._final(this.lastLostReason || 'Connection lost.'); return; }
-      if (!this.isHost && t - this._lastDial >= REDIAL_EVERY_MS) this._redial();
-      if (this.isHost && this.peer && !this.peer.destroyed && this.peer.disconnected) { try { this.peer.reconnect(); } catch (_) {} }
+    for (const L of [...this.links.values()]) {
+      if (stalled) L.lastRecv = Math.max(L.lastRecv, t - 500);
+      if (L.state === 'open') {
+        if (t - L.lastRecv > SILENCE_TIMEOUT_MS && t > L.holdUntil) { this._linkLost(L, 'Connection timed out.'); continue; }
+        const every = L.pingBurst > 0 ? 200 : PING_INTERVAL_MS;
+        if (t - L.lastPing >= every) { if (L.pingBurst > 0) L.pingBurst--; this._sendPing(L); }
+        if (t - L.lastStats >= STATS_EVERY_MS) { L.lastStats = t; this._probePath(L); }
+      } else if (L.state === 'reconnecting') {
+        if (this.isHost) {
+          if (t > L.deadline) this._removeLink(L, L.lostReason || 'Connection lost.');
+        } else {
+          if (t > this.reconnectDeadline) { this._final(this.lastLostReason || 'Connection lost.'); return; }
+          if (t - this._lastDial >= REDIAL_EVERY_MS) this._redial();
+        }
+      }
+    }
+    if (this.isHost) {
+      if (this.peer && !this.peer.destroyed && this.peer.disconnected && [...this.links.values()].some((L) => L.state === 'reconnecting')) { try { this.peer.reconnect(); } catch (_) {} }
+      if (this.links.size && t - this._lastRosterPush > ROSTER_EVERY_MS) this._rosterChanged(); // keeps per-player pings fresh
     }
   }
 
-  async _probePath() {
-    const pc = this.conn && this.conn.peerConnection;
+  async _probePath(L) {
+    const pc = L.conn && L.conn.peerConnection;
     if (!pc || !pc.getStats) return;
     try {
       const rep = await pc.getStats();
       const info = classifyStats(rep);
       if (!info) return;
-      const changed = !this.path || this.path.type !== info.type;
-      this.path = info;
-      if (changed) this.dispatchEvent(new CustomEvent('path', { detail: info }));
+      const changed = !L.path || L.path.type !== info.type;
+      L.path = info;
+      if (changed) { this.dispatchEvent(new CustomEvent('path', { detail: { ...info, id: L.id } })); if (this.isHost) this._rosterChanged(); }
     } catch (_) {}
   }
 
-  _onLost(reason, remoteLeft = false) {
-    if (this._disposed || this.state === 'closed') return;
+  _linkLost(L, reason, left = false) {
+    if (this._disposed || this._state === 'closed') return;
+    L.lostReason = reason;
+    if (this.isHost) {
+      if (left || L.kicked) { this._removeLink(L, left ? 'left' : reason); return; }
+      if (L.state !== 'open') return;
+      if (!this.autoReconnect) { this._removeLink(L, reason); return; }
+      L.state = 'reconnecting';
+      L.deadline = now() + RECONNECT_WINDOW_MS;
+      const old = L.conn; L.conn = null; L.path = null;
+      if (old) { try { old.close(); } catch (_) {} }
+      this.dispatchEvent(new CustomEvent('peerdrop', { detail: { id: L.id, name: this._nameOf(L), reason, deadline: L.deadline, windowMs: RECONNECT_WINDOW_MS } }));
+      if (this.legacy && L === this.primary) this.dispatchEvent(new CustomEvent('reconnecting', { detail: { reason, deadline: L.deadline, windowMs: RECONNECT_WINDOW_MS } }));
+      if (this.peer && this.peer.destroyed && this._Peer) { try { this._makeHostPeer(this.code); } catch (e) { this._emitError(e); } }
+      this._rosterChanged();
+      return;
+    }
+    // guest: the link to the host
     this.lastLostReason = reason;
-    if (this.state === 'reconnecting') return; // already handling it
-    if (this.state === 'open' && this.autoReconnect && !remoteLeft && !this._remoteLeft) { this._beginReconnect(reason); return; }
+    if (L.state === 'reconnecting') return; // already handling it
+    if (L.state === 'open' && this.autoReconnect && !left && !L.left) { this._beginReconnect(reason); return; }
     this._final(reason);
   }
 
   _beginReconnect(reason) {
-    this.state = 'reconnecting';
-    this.connected = false;
-    this.reconnects++;
+    const L = this.links.get('p0');
+    this._state = 'reconnecting';
+    L.state = 'reconnecting';
     this.reconnectDeadline = now() + RECONNECT_WINDOW_MS;
-    const old = this.conn;
-    this.conn = null;
+    const old = L.conn;
+    L.conn = null; L.path = null;
     if (old) { try { old.close(); } catch (_) {} }
-    this.path = null;
     this.dispatchEvent(new CustomEvent('reconnecting', { detail: { reason, deadline: this.reconnectDeadline, windowMs: RECONNECT_WINDOW_MS } }));
-    if (!this.isHost) { this._lastDial = -Infinity; setTimeout(() => { if (this.state === 'reconnecting') this._redial(); }, 300); }
-    else if (this.peer && this.peer.destroyed && this._Peer) {
-      try { this._makeHostPeer(this.code); } catch (e) { this._emitError(e); }
-    }
+    this._lastDial = -Infinity;
+    setTimeout(() => { if (L.state === 'reconnecting') this._redial(); }, 300);
   }
 
   _redial() {
-    if (this._disposed || this.state !== 'reconnecting') return;
+    const L = this.links.get('p0');
+    if (this._disposed || !L || L.state !== 'reconnecting') return;
     this._lastDial = now();
     const peer = this.peer;
     try {
       if (!peer || peer.destroyed) {
         const p = new this._Peer({ config: this._config, debug: 1 });
         this.peer = p;
-        p.on('open', () => { if (this.state === 'reconnecting') this._redialConn(); });
+        p.on('open', () => { if (L.state === 'reconnecting') this._redialConn(); });
         p.on('error', (err) => { if (err?.type !== 'peer-unavailable') this._emitError(err); });
         p.on('disconnected', () => { if (!this._disposed && !p.destroyed) setTimeout(() => { try { if (!p.destroyed && p.disconnected) p.reconnect(); } catch (_) {} }, 500); });
         return;
@@ -679,24 +952,25 @@ export class Net extends EventTarget {
   }
 
   _redialConn() {
+    const L = this.links.get('p0');
     const conn = this._dial();
     conn.on('open', () => {
-      if (conn !== this._pendingConn || this.state !== 'reconnecting') { try { conn.close(); } catch (_) {} return; }
+      if (conn !== this._pendingConn || L.state !== 'reconnecting') { try { conn.close(); } catch (_) {} return; }
       this._pendingConn = null;
-      this.conn = conn;
-      this._attach(conn);
-      this._onOpen(true);
+      L.conn = conn;
+      this._attach(L, conn);
+      this._guestOpen(true);
     });
+    conn.on('data', (m) => { if (conn === this._pendingConn && m && m.type === 'kicked') { L.left = true; this._final('The host removed you from the room.'); } });
     conn.on('error', () => { if (conn === this._pendingConn) this._pendingConn = null; });
     conn.on('close', () => { if (conn === this._pendingConn) this._pendingConn = null; });
   }
 
   _final(reason) {
-    if (this.state === 'closed') return;
-    this.state = 'closed';
-    this.connected = false;
+    if (this._state === 'closed') return;
+    this._state = 'closed';
     this._stopTimer();
-    try { this.conn && this.conn.close(); } catch (_) {}
+    for (const L of this.links.values()) { L.state = 'gone'; try { L.conn && L.conn.close(); } catch (_) {} }
     this.dispatchEvent(new CustomEvent('disconnected', { detail: { reason } }));
   }
 
@@ -707,13 +981,15 @@ export class Net extends EventTarget {
 
   _destroyPeer() {
     try { this._pendingConn && this._pendingConn.close(); } catch (_) {}
-    try { this.conn && this.conn.close(); } catch (_) {}
+    for (const L of this.links.values()) { try { L.conn && L.conn.close(); } catch (_) {} L.conn = null; }
     try { this.peer && !this.peer.destroyed && this.peer.destroy(); } catch (_) {}
     this._pendingConn = null;
-    this.conn = null;
     this.peer = null;
   }
 }
+
+function idNum(id) { const n = parseInt(String(id).slice(1), 10); return Number.isFinite(n) ? n : 99; }
+
 
 // ======================================================================= RemoteShip
 const INTERP_DELAY_MS = 100;   // fallback delay when no StreamTiming is attached

@@ -413,6 +413,31 @@ function same(a, b) {
   return false;
 }
 
+// ============================================================================ teams
+/** Team assignment for a lobby: list = [{id, pick:'blue'|'red'|'auto'}] in join order, cap = max per team.
+ *  Picks are honoured while the team has room; everyone else (and overflow) goes to the smaller team (ties: blue).
+ *  Returns {id: 'blue'|'red'}. */
+export function balanceTeams(list, cap = Infinity) {
+  const out = {}, n = { blue: 0, red: 0 };
+  const rest = [];
+  for (const m of list || []) {
+    if ((m.pick === 'blue' || m.pick === 'red') && n[m.pick] < cap) { out[m.id] = m.pick; n[m.pick]++; }
+    else rest.push(m);
+  }
+  for (const m of rest) {
+    let t = n.blue <= n.red ? 'blue' : 'red';
+    if (n[t] >= cap) t = t === 'blue' ? 'red' : 'blue';
+    out[m.id] = t; n[t]++;
+  }
+  // nobody on one side (e.g. everyone picked blue and fits): move the last auto / pick across so both teams exist
+  if (list && list.length >= 2 && (!n.blue || !n.red)) {
+    const from = n.blue ? 'blue' : 'red', to = from === 'blue' ? 'red' : 'blue';
+    const mv = [...rest].reverse().find((m) => out[m.id] === from) || [...list].reverse().find((m) => out[m.id] === from);
+    if (mv) { out[mv.id] = to; n[from]--; n[to]++; }
+  }
+  return out;
+}
+
 // ============================================================================ invite links / chat / misc
 const CODE_RE = /^[A-HJ-NP-Z]{4}-\d{2}$/;
 /** 'abcd12' / ' ABCD-12 ' -> 'ABCD-12' (or the trimmed upper-cased input when it can't be normalized). */

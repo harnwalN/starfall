@@ -1,6 +1,7 @@
-// STARFALL: SKYFALL DUEL — renderer: a hardlight duel platform floating above a sunset cloud sea, built from the very
-// same boxes the physics uses (duelarena.js), energy barrier walls, jump pads, pickup pedestals, the power-up crown,
-// procedural jetpack pilots, projectiles and all combat effects (tracers, rail beams, bursts, explosions, sparks).
+// STARFALL: SKYFALL DUEL — renderer: a multi-tier hardlight citadel floating above a sunset cloud sea, built from the
+// very same boxes the physics uses (duelarena.js), railings, hazard gaps, updraft columns, energy barrier walls, jump
+// pads, pickup pedestals, the power-up crown, procedural jetpack pilots, projectiles, vortex fields and all combat
+// effects (tracers, rail beams, helix lasers, chain lightning, bursts, explosions, sparks).
 import * as THREE from 'three';
 
 const TEAM = {
@@ -9,8 +10,10 @@ const TEAM = {
 };
 const KIND_COL = {
   deck: 0xe9e1cf, stone: 0xcdbfa8, metal: 0x8a94a6, glass: 0x9fe8ff, pillar: 0xf1ead9, trim: 0xd7a75a, core: 0x5a6280,
+  rail: 0xc3cad6, wall: 0xd6cbb4, step: 0xd9ccb3, hazard: 0xffc23a,
 };
-const ITEM_COL = { smg: 0xb8ff6a, scatter: 0xff9a3c, disc: 0xd88cff, swarm: 0xffd04a, rail: 0x5cf2ff, health: 0x5cff8a, armor: 0x5aa8ff };
+const ITEM_COL = { smg: 0xb8ff6a, scatter: 0xff9a3c, disc: 0xd88cff, swarm: 0xffd04a, rail: 0x5cf2ff, health: 0x5cff8a, armor: 0x5aa8ff,
+  helix: 0x6affd8, coil: 0x9fd0ff, vortex: 0xb06cff, lobber: 0xff6a2a, flak: 0xffe08a };
 export const POWER_COL = { over: 0xff4a2a, aegis: 0x4fe3ff, haste: 0xb6ff3a };
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -33,6 +36,13 @@ function panelTexture() {
     c.strokeRect(1, 1, S - 2, S - 2); c.beginPath(); c.moveTo(S / 2, 0); c.lineTo(S / 2, S); c.moveTo(0, S / 2); c.lineTo(S, S / 2); c.stroke();
     c.strokeStyle = 'rgba(255,255,255,0.35)'; c.lineWidth = 1; c.strokeRect(4, 4, S - 8, S - 8);
     c.fillStyle = 'rgba(60,55,50,0.4)'; for (const [x, y] of [[10, 10], [S - 14, 10], [10, S - 14], [S - 14, S - 14]]) c.fillRect(x, y, 4, 4);
+  });
+}
+function stripeTexture() {
+  return canvasTex(128, (c, S) => {
+    c.fillStyle = '#1b1a18'; c.fillRect(0, 0, S, S);
+    c.fillStyle = '#ffc23a';
+    for (let i = -S; i < S * 2; i += 32) { c.beginPath(); c.moveTo(i, 0); c.lineTo(i + 16, 0); c.lineTo(i + 16 - S, S); c.lineTo(i - S, S); c.closePath(); c.fill(); }
   });
 }
 function glowTexture() {
@@ -185,8 +195,13 @@ const GUN_SHAPES = {
   disc: [[0.12, 0.14, 0.5, 0, 0, -0.15], [0.3, 0.04, 0.3, 0, 0.1, -0.35]],
   swarm: [[0.18, 0.18, 0.7, 0, 0.05, -0.15], [0.22, 0.22, 0.1, 0, 0.05, -0.52]],
   rail: [[0.08, 0.1, 0.95, 0, 0, -0.35], [0.03, 0.03, 0.4, 0, 0.05, -0.95], [0.06, 0.14, 0.12, 0, -0.08, -0.05]],
+  helix: [[0.1, 0.12, 0.56, 0, 0, -0.16], [0.16, 0.16, 0.08, 0, 0, -0.42], [0.04, 0.04, 0.22, 0.05, 0.05, -0.52], [0.04, 0.04, 0.22, -0.05, -0.05, -0.52]],
+  coil: [[0.09, 0.12, 0.4, 0, 0, -0.1], [0.14, 0.14, 0.05, 0, 0.01, -0.3], [0.14, 0.14, 0.05, 0, 0.01, -0.38], [0.14, 0.14, 0.05, 0, 0.01, -0.46], [0.03, 0.03, 0.12, 0, 0.01, -0.54]],
+  vortex: [[0.14, 0.16, 0.48, 0, 0, -0.12], [0.26, 0.26, 0.05, 0, 0.02, -0.4], [0.12, 0.12, 0.14, 0, 0.02, -0.46]],
+  lobber: [[0.15, 0.15, 0.5, 0, 0.02, -0.12], [0.2, 0.2, 0.16, 0, 0.02, -0.44], [0.05, 0.14, 0.06, 0, -0.12, -0.05]],
+  flak: [[0.12, 0.14, 0.7, 0, 0, -0.22], [0.18, 0.06, 0.18, 0, 0.1, -0.18], [0.08, 0.08, 0.16, 0.07, 0, -0.62], [0.08, 0.08, 0.16, -0.07, 0, -0.62]],
 };
-const GUN_GLOW = { arc: 0x7fe9ff, smg: 0xb8ff6a, scatter: 0xff9a3c, disc: 0xd88cff, swarm: 0xffd04a, rail: 0x5cf2ff };
+const GUN_GLOW = { arc: 0x7fe9ff, smg: 0xb8ff6a, scatter: 0xff9a3c, disc: 0xd88cff, swarm: 0xffd04a, rail: 0x5cf2ff, helix: 0x6affd8, coil: 0x9fd0ff, vortex: 0xb06cff, lobber: 0xff6a2a, flak: 0xffe08a };
 
 export function buildPilotMesh(team) {
   const T = TEAM[team] || TEAM.blue;
@@ -380,6 +395,7 @@ export class DuelWorld {
     this.scene.fog = new THREE.Fog(this.pal.fog, 160, 720);
     this.glowTex = glowTexture();
     this.panelTex = panelTexture();
+    this.stripeTex = stripeTexture();
     this._buildSky(); this._buildLights(); this._buildArena(); this._buildBarrier(); this._buildPads(); this._buildItems(); this._buildFx();
     this.pilots = [];
     this._onResize = () => this.resize();
@@ -433,7 +449,7 @@ export class DuelWorld {
   _buildArena() {
     const A = this.arena;
     const groups = {};
-    for (const b of A.boxes) (groups[b.kind] || (groups[b.kind] = [])).push(b);
+    for (const b of A.boxes) { const k = b.hazard ? 'hazard' : b.kind; (groups[k] || (groups[k] = [])).push(b); }
     this.arenaGroup = new THREE.Group(); this.scene.add(this.arenaGroup);
     for (const kind in groups) {
       const geo = boxesGeometry(groups[kind], kind);
@@ -442,22 +458,37 @@ export class DuelWorld {
         mat = new THREE.MeshStandardMaterial({ color: KIND_COL.glass, transparent: true, opacity: 0.22, roughness: 0.05, metalness: 0.2, emissive: 0x3cc8ff, emissiveIntensity: 0.25, depthWrite: false, side: THREE.DoubleSide });
       } else if (kind === 'core') {
         mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45, metalness: 0.2, map: this.panelTex, vertexColors: true, emissive: 0x101830 });
+      } else if (kind === 'hazard') {
+        mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6, metalness: 0.1, map: this.stripeTex, emissive: 0x3a2400, emissiveIntensity: 0.6 });
+      } else if (kind === 'rail') {
+        mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35, metalness: 0.55, vertexColors: true, emissive: 0x0d2a36, emissiveIntensity: 0.6 });
       } else {
         mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: kind === 'metal' ? 0.45 : 0.75, metalness: kind === 'metal' || kind === 'trim' ? 0.25 : 0.05, map: this.panelTex, vertexColors: true });
       }
       const m = new THREE.Mesh(geo, mat);
-      m.castShadow = kind !== 'glass'; m.receiveShadow = true;
+      m.castShadow = kind !== 'glass' && kind !== 'rail'; m.receiveShadow = true;
       if (kind === 'glass') m.renderOrder = 3;
       this.arenaGroup.add(m);
     }
-    // glowing edge strips along the top rims of walkable platforms + glass outlines (readability at speed)
-    const pts = [], gpts = [];
+    // glowing edge strips along the top rims of walkable platforms, stair noses, railing tops + glass outlines
+    const pts = [], gpts = [], rpts = [], spts = [];
     for (const b of A.boxes) {
-      const big = (b.x1 - b.x0) > 2.5 && (b.z1 - b.z0) > 2.5;
-      const arr = b.kind === 'glass' ? gpts : big && b.kind !== 'pillar' && b.kind !== 'core' ? pts : null;
-      if (!arr) continue;
       const y = b.y1 + 0.02;
       const c = [[b.x0, b.z0], [b.x1, b.z0], [b.x1, b.z1], [b.x0, b.z1]];
+      if (b.kind === 'rail') {
+        if (b.hazard) continue;
+        const along = (b.x1 - b.x0) >= (b.z1 - b.z0);
+        if (along) rpts.push(b.x0, y, (b.z0 + b.z1) / 2, b.x1, y, (b.z0 + b.z1) / 2); else rpts.push((b.x0 + b.x1) / 2, y, b.z0, (b.x0 + b.x1) / 2, y, b.z1);
+        continue;
+      }
+      if (b.kind === 'step') { // stair nose lines (both long edges of the tread; the visible one reads as the nose)
+        const along = (b.x1 - b.x0) >= (b.z1 - b.z0);
+        if (along) spts.push(b.x0, y, b.z0, b.x1, y, b.z0, b.x0, y, b.z1, b.x1, y, b.z1); else spts.push(b.x0, y, b.z0, b.x0, y, b.z1, b.x1, y, b.z0, b.x1, y, b.z1);
+        continue;
+      }
+      const big = (b.x1 - b.x0) > 2.5 && (b.z1 - b.z0) > 2.5;
+      const arr = b.kind === 'glass' ? gpts : big && b.kind !== 'pillar' && b.kind !== 'core' && b.kind !== 'wall' && b.name !== 'FOUNDATION' ? pts : null;
+      if (!arr) continue;
       for (let i = 0; i < 4; i++) { const p = c[i], q = c[(i + 1) % 4]; arr.push(p[0], y, p[1], q[0], y, q[1]); }
       if (b.kind === 'glass') { const yb = b.y0; for (let i = 0; i < 4; i++) { const p = c[i], q = c[(i + 1) % 4]; arr.push(p[0], yb, p[1], q[0], yb, q[1]); } }
     }
@@ -468,11 +499,13 @@ export class DuelWorld {
     };
     lineMesh(pts, 0xffd08a, 0.75);
     lineMesh(gpts, 0x8ff0ff, 0.9);
-    // hardlight emitters under the big platforms (soft glow discs facing down)
+    lineMesh(rpts, 0x7fe9ff, 0.85);
+    lineMesh(spts, 0xffe2b0, 0.45);
+    // hardlight emitters under the raised platforms (soft glow discs facing down)
     const emMat = new THREE.MeshBasicMaterial({ map: this.glowTex, color: 0x6fe0ff, transparent: true, opacity: 0.55, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false, side: THREE.DoubleSide });
     for (const b of A.boxes) {
       const w = b.x1 - b.x0, d = b.z1 - b.z0;
-      if (w < 8 || d < 8 || b.y0 < -10 || b.kind === 'glass') continue;
+      if (w < 8 || d < 8 || b.y0 < 2 || b.kind === 'glass') continue;
       const e = new THREE.Mesh(new THREE.PlaneGeometry(Math.min(w, d) * 0.9, Math.min(w, d) * 0.9).rotateX(Math.PI / 2), emMat);
       e.position.set((b.x0 + b.x1) / 2, b.y0 - 0.05, (b.z0 + b.z1) / 2);
       this.arenaGroup.add(e);
@@ -485,6 +518,67 @@ export class DuelWorld {
         const g = new THREE.BoxGeometry(b.x1 - b.x0 + 0.06, 0.12, b.z1 - b.z0 + 0.06);
         const m = new THREE.Mesh(g, bandMat); m.position.set((b.x0 + b.x1) / 2, y, (b.z0 + b.z1) / 2); this.arenaGroup.add(m);
       }
+    }
+    this._buildHazards();
+    this._buildLifts();
+  }
+
+  /** Hazard gaps: red glowing rim, warning-stripe apron, a red haze down the shaft. */
+  _buildHazards() {
+    const A = this.arena;
+    this.hazardFx = [];
+    const rim = [], apron = new THREE.MeshStandardMaterial({ map: this.stripeTex, color: 0xffffff, roughness: 0.7, emissive: 0x2a1a00, emissiveIntensity: 0.5, polygonOffset: true, polygonOffsetFactor: -2 });
+    const haze = new THREE.MeshBasicMaterial({ color: 0xff3a22, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, side: THREE.DoubleSide });
+    for (const h of A.holes) {
+      const y = 0.03, o = 1.5;
+      const c = [[h.x0, h.z0], [h.x1, h.z0], [h.x1, h.z1], [h.x0, h.z1]];
+      for (let i = 0; i < 4; i++) { const p = c[i], q = c[(i + 1) % 4]; rim.push(p[0], y, p[1], q[0], y, q[1]); rim.push(p[0], -1.5, p[1], q[0], -1.5, q[1]); }
+      // striped apron around the railing (decal on the deck; not a collider)
+      for (const [x0, x1, z0, z1] of [[h.x0 - o, h.x1 + o, h.z1 + 0.3, h.z1 + o], [h.x0 - o, h.x1 + o, h.z0 - o, h.z0 - 0.3], [h.x1 + 0.3, h.x1 + o, h.z0 - 0.3, h.z1 + 0.3], [h.x0 - o, h.x0 - 0.3, h.z0 - 0.3, h.z1 + 0.3]]) {
+        const g = new THREE.PlaneGeometry(x1 - x0, z1 - z0).rotateX(-Math.PI / 2);
+        const uv = g.attributes.uv; for (let k = 0; k < uv.count; k++) uv.setXY(k, uv.getX(k) * (x1 - x0) / 1.2, uv.getY(k) * (z1 - z0) / 1.2);
+        const m = new THREE.Mesh(g, apron); m.position.set((x0 + x1) / 2, 0.012, (z0 + z1) / 2); m.receiveShadow = true; this.arenaGroup.add(m);
+      }
+      // haze curtain down the shaft
+      for (let k = 0; k < 4; k++) {
+        const p = c[k], q = c[(k + 1) % 4], len = Math.hypot(q[0] - p[0], q[1] - p[1]);
+        const g = new THREE.PlaneGeometry(len, 16);
+        const m = new THREE.Mesh(g, haze); m.position.set((p[0] + q[0]) / 2, -9, (p[1] + q[1]) / 2); m.rotation.y = Math.atan2(-(q[1] - p[1]), q[0] - p[0]); this.arenaGroup.add(m);
+      }
+      this.hazardFx.push({ h });
+    }
+    if (rim.length) {
+      const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(rim, 3));
+      this.hazardRim = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xff3a22, transparent: true, opacity: 1, toneMapped: false }));
+      this.arenaGroup.add(this.hazardRim);
+    }
+  }
+
+  /** Updraft columns: grilled vent at the base, a translucent rising column, a ring marking the top. */
+  _buildLifts() {
+    this.liftFx = [];
+    this.liftU = { uTime: { value: 0 }, uColor: { value: new THREE.Color(0x8fe6ff) } };
+    const colMat = new THREE.ShaderMaterial({
+      uniforms: this.liftU, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false,
+      vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: `uniform float uTime; uniform vec3 uColor; varying vec2 vUv;
+        void main(){ float band = 0.5 + 0.5 * sin(vUv.y * 40.0 - uTime * 9.0 + sin(vUv.x * 18.85) * 1.5);
+          float edge = smoothstep(0.0, 0.08, vUv.y) * (1.0 - smoothstep(0.85, 1.0, vUv.y));
+          float a = (0.06 + 0.16 * band * band) * edge; gl_FragColor = vec4(uColor * a, 1.0); }`,
+    });
+    const ventMat = new THREE.MeshStandardMaterial({ color: 0x2c303a, metalness: 0.75, roughness: 0.35 });
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0x8fe6ff, toneMapped: false });
+    const topMat = new THREE.MeshBasicMaterial({ color: 0x8fe6ff, transparent: true, opacity: 0.5, toneMapped: false, blending: THREE.AdditiveBlending, depthWrite: false });
+    for (const L of this.arena.lifts) {
+      const g = new THREE.Group(); g.position.set(L.x, L.y0, L.z);
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(L.r, L.r * 1.05, 0.1, 28), ventMat); base.position.y = 0.05; base.receiveShadow = true; g.add(base);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(L.r * 0.95, 0.05, 6, 32).rotateX(Math.PI / 2), ringMat); ring.position.y = 0.11; g.add(ring);
+      for (let k = -2; k <= 2; k++) { const bar = new THREE.Mesh(new THREE.BoxGeometry(L.r * 1.7 * Math.sqrt(1 - (k / 2.6) ** 2), 0.04, 0.06), ringMat); bar.position.set(0, 0.11, k * L.r * 0.32); g.add(bar); }
+      const H = L.y1 - L.y0 + 2.6;
+      const col = new THREE.Mesh(new THREE.CylinderGeometry(L.r * 0.92, L.r * 0.92, H, 24, 1, true), colMat); col.position.y = H / 2 + 0.1; col.renderOrder = 5; g.add(col);
+      const top = new THREE.Mesh(new THREE.TorusGeometry(L.r * 1.05, 0.04, 6, 32).rotateX(Math.PI / 2), topMat); top.position.y = L.y1 - L.y0 + 2.1; g.add(top);
+      this.scene.add(g);
+      this.liftFx.push({ L, g, acc: Math.random() });
     }
   }
 
@@ -594,7 +688,20 @@ export class DuelWorld {
     this.discMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.32, 0.32, 0.06, 18), projMat(0xe6b8ff), 32);
     this.rocketMesh = new THREE.InstancedMesh(new THREE.CapsuleGeometry(0.07, 0.32, 3, 6).rotateX(Math.PI / 2), projMat(0xffe08a), 48);
     this.boltMesh = new THREE.InstancedMesh(new THREE.CapsuleGeometry(0.06, 0.9, 3, 6).rotateX(Math.PI / 2), projMat(0xbff4ff), 64);
-    for (const m of [this.discMesh, this.rocketMesh, this.boltMesh]) { m.count = 0; m.frustumCulled = false; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); this.scene.add(m); }
+    this.grenadeMesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.2, 1), projMat(0xff8a4a), 32);
+    this.flakMesh = new THREE.InstancedMesh(new THREE.CapsuleGeometry(0.08, 0.3, 3, 6).rotateX(Math.PI / 2), projMat(0xfff0b0), 48);
+    this.wellMesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.32, 1), projMat(0xd8b0ff), 16);
+    for (const m of [this.discMesh, this.rocketMesh, this.boltMesh, this.grenadeMesh, this.flakMesh, this.wellMesh]) { m.count = 0; m.frustumCulled = false; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); this.scene.add(m); }
+    // vortex fields: pooled swirling shells
+    this.fieldFx = Array.from({ length: 6 }, () => {
+      const g = new THREE.Group();
+      const shell = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 2), new THREE.MeshBasicMaterial({ color: 0xb06cff, wireframe: true, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }));
+      const core = new THREE.Mesh(new THREE.SphereGeometry(0.5, 16, 10), new THREE.MeshBasicMaterial({ color: 0x1a0830, transparent: true, opacity: 0.85, depthWrite: false }));
+      const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: 0xb06cff, transparent: true, opacity: 0.8, depthWrite: false, blending: THREE.AdditiveBlending }));
+      halo.scale.set(3.2, 3.2, 1);
+      g.add(shell, core, halo); g.visible = false; this.scene.add(g);
+      return { g, shell, core, halo, used: false };
+    });
     // flash lights
     this.flashes = [0, 1, 2].map(() => { const l = new THREE.PointLight(0xffaa66, 0, 20, 2); l.userData = { t: 1, life: 0.1, peak: 0 }; this.scene.add(l); return l; });
     this._fi = 0;
@@ -625,6 +732,11 @@ export class DuelWorld {
     return h;
   }
   setPilotVisible(h, v) { h.visible = !!v; h.mesh.setVisible(v); }
+  removePilot(h) {
+    const i = this.pilots.indexOf(h);
+    if (i >= 0) this.pilots.splice(i, 1);
+    for (const o of [h.mesh.group, h.cable, h.aura]) if (o) this.scene.remove(o);
+  }
 
   _updatePilots(dt) {
     for (const h of this.pilots) {
@@ -676,8 +788,12 @@ export class DuelWorld {
       beam: (from, to, charge, color) => this.beam(from, to, charge, color),
       muzzle: (pos, dir, color, w) => this.muzzle(pos, dir, color, w),
       impact: (pos, normal, color, w) => this.impact(pos, normal, color, w),
-      explode: (pos, r, color) => this.explode(pos, r, color),
+      explode: (pos, r, color, w) => this.explode(pos, r, color, w),
       bounce: (pos, n, color) => this.bounceFx(pos, n, color),
+      laser: (from, to, ramp, color, shooter) => this.laser(from, to, ramp, color, shooter),
+      zap: (pts, color) => this.zap(pts, color),
+      field: (pos, r, color) => this.fieldOpen(pos, r, color),
+      implode: (pos, r, color) => this.implode(pos, r, color),
     };
   }
   tracer(from, to, color, w) {
@@ -725,7 +841,107 @@ export class DuelWorld {
     }
     this.fire.emit(pos[0], pos[1], pos[2], 0, 0, 0, 0.15, 0.9, 0.3, _col.r * 2, _col.g * 2, _col.b * 2, 1, 0, 0);
   }
-  explode(pos, r = 3.5, color = 0xffd04a) {
+  /** Helix beam tick: a bright core plus two counter-rotating strands; thicker as the ramp builds. */
+  laser(from, to, ramp, color, shooter) {
+    _col.set(color);
+    const a = [from.x, from.y, from.z];
+    const dx = to[0] - from.x, dy = to[1] - from.y, dz = to[2] - from.z, L = Math.hypot(dx, dy, dz) || 1;
+    const k = 1.2 + ramp * 1.2;
+    this.lines.seg(a, to, 0.075, _col.r * k * 1.4, _col.g * k * 1.4, _col.b * k * 1.4);
+    // perpendicular basis for the strands
+    _v1.set(dx / L, dy / L, dz / L); _v2.set(0, 1, 0); if (Math.abs(_v1.y) > 0.9) _v2.set(1, 0, 0);
+    _v3.crossVectors(_v1, _v2).normalize(); _v2.crossVectors(_v3, _v1).normalize();
+    const n = Math.min(40, Math.max(6, Math.round(L / 1.2))), rad = 0.07 + ramp * 0.1, ph = this.time * 14;
+    for (const sgn of [1, -1]) {
+      let px = from.x, py = from.y, pz = from.z;
+      for (let i = 1; i <= n; i++) {
+        const u = i / n, ang = sgn * (u * L * 2.2 + ph), c = Math.cos(ang) * rad, sn = Math.sin(ang) * rad;
+        const qx = from.x + dx * u + _v3.x * c + _v2.x * sn, qy = from.y + dy * u + _v3.y * c + _v2.y * sn, qz = from.z + dz * u + _v3.z * c + _v2.z * sn;
+        this.lines.seg([px, py, pz], [qx, qy, qz], 0.07, _col.r * k, _col.g * k, _col.b * k);
+        px = qx; py = qy; pz = qz;
+      }
+    }
+    this.fire.emit(to[0], to[1], to[2], 0, 0, 0, 0.08, 0.35 + ramp * 0.5, 0.1, _col.r * 2, _col.g * 2, _col.b * 2, 1, 0, 0);
+    this.fire.emit(from.x, from.y, from.z, 0, 0, 0, 0.06, 0.25 + ramp * 0.2, 0.1, _col.r * 2, _col.g * 2, _col.b * 2, 1, 0, 0);
+    if (from.distanceToSquared(this.camera.position) < 900 && Math.random() < 0.3) this._flash(from, color, 2 + ramp * 3, 0.06, 6);
+  }
+  /** Storm Coil: jagged lightning through every link of the chain. */
+  zap(pts, color) {
+    _col.set(color);
+    for (let s = 0; s < pts.length - 1; s++) {
+      const a = pts[s], b = pts[s + 1], L = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      for (let rep = 0; rep < 2; rep++) {
+        const n = Math.max(3, Math.round(L / 1.1)), j = 0.25 + L * 0.02;
+        let p = a;
+        for (let i = 1; i <= n; i++) {
+          const u = i / n, q = i === n ? b : [a[0] + (b[0] - a[0]) * u + (Math.random() - 0.5) * j, a[1] + (b[1] - a[1]) * u + (Math.random() - 0.5) * j, a[2] + (b[2] - a[2]) * u + (Math.random() - 0.5) * j];
+          this.lines.seg(p, q, 0.11 + rep * 0.05, _col.r * 2.2, _col.g * 2.2, _col.b * 2.2);
+          p = q;
+        }
+      }
+      if (s > 0 || pts.length === 2) {
+        for (let i = 0; i < 6; i++) this.lines.spark(b[0], b[1], b[2], (Math.random() - 0.5) * 10, (Math.random() - 0.5) * 10, (Math.random() - 0.5) * 10, 0.18, _col.r * 2, _col.g * 2, _col.b * 2, 0.02, 4);
+        this.fire.emit(b[0], b[1], b[2], 0, 0, 0, 0.14, 1.1, 0.3, _col.r * 2.2, _col.g * 2.2, _col.b * 2.2, 1, 0, 0);
+      }
+    }
+    this._flash(pts[pts.length - 1], color, 18, 0.1, 12);
+  }
+  fieldOpen(pos, r, color) {
+    _col.set(color);
+    for (let i = 0; i < 30; i++) {
+      _v1.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize().multiplyScalar(2 + Math.random() * 4);
+      this.fire.emit(pos[0], pos[1], pos[2], _v1.x, _v1.y, _v1.z, 0.4, 0.6, 0.1, _col.r * 1.6, _col.g * 1.6, _col.b * 1.6, 1, 2, 0);
+    }
+    this._flash(pos, color, 20, 0.3, r * 2);
+  }
+  implode(pos, r, color) {
+    _col.set(color);
+    for (let i = 0; i < 40; i++) {
+      _v1.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize().multiplyScalar(6 + Math.random() * 12);
+      this.lines.spark(pos[0], pos[1], pos[2], _v1.x, _v1.y, _v1.z, 0.3 + Math.random() * 0.3, _col.r * 2, _col.g * 2, _col.b * 2, 0.03, 0);
+    }
+    this.fire.emit(pos[0], pos[1], pos[2], 0, 0, 0, 0.3, 1.2, r * 1.6, _col.r * 2, _col.g * 2, _col.b * 2, 1, 0, 0);
+    this._flash(pos, color, 45, 0.35, 22);
+    const ring = this.rings.find((m) => m.userData.t >= 1) || this.rings[0];
+    ring.position.set(pos[0], pos[1], pos[2]); ring.userData.t = 0; ring.userData.r = r; ring.visible = true; ring.material.color.set(color);
+  }
+  /** Active vortex fields (DuelCombat.fields): swirling shells shrinking toward the implosion, debris spiralling in. */
+  drawFields(fields) {
+    for (const f of this.fieldFx) f.used = false;
+    let i = 0;
+    for (const F of fields) {
+      if (F.dead || i >= this.fieldFx.length) continue;
+      const fx = this.fieldFx[i++]; fx.used = true;
+      const u = F.age / F.life, R = 9 * (1 - u * 0.55);
+      fx.g.visible = true; fx.g.position.set(F.p[0], F.p[1], F.p[2]);
+      fx.shell.scale.setScalar(R * 0.6); fx.shell.rotation.y += 0.08; fx.shell.rotation.x += 0.03;
+      fx.shell.material.opacity = 0.18 + 0.25 * u;
+      fx.core.scale.setScalar(0.6 + u * 0.9);
+      fx.halo.material.opacity = 0.5 + 0.4 * Math.sin(this.time * 20);
+      if (Math.random() < 0.9) for (let k = 0; k < 3; k++) {
+        const a = Math.random() * Math.PI * 2, e = (Math.random() - 0.5) * 2, d = R * (0.6 + Math.random() * 0.4);
+        const px = F.p[0] + Math.cos(a) * d, py = F.p[1] + e * d * 0.5, pz = F.p[2] + Math.sin(a) * d;
+        const sp = 1.5 / 0.45;
+        this.lines.spark(px, py, pz, (F.p[0] - px) * sp - Math.sin(a) * 6, (F.p[1] - py) * sp, (F.p[2] - pz) * sp + Math.cos(a) * 6, 0.3, 1.2, 0.8, 2.0, 0.04, 0);
+      }
+    }
+    for (const f of this.fieldFx) if (!f.used) f.g.visible = false;
+  }
+  explode(pos, r = 3.5, color = 0xffd04a, w = 'swarm') {
+    if (w === 'flak') {
+      // airburst: hot white core, dark shrapnel smoke, lots of fast fragments
+      for (let i = 0; i < 34; i++) {
+        _v1.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize().multiplyScalar(16 + Math.random() * 20);
+        this.lines.spark(pos[0], pos[1], pos[2], _v1.x, _v1.y, _v1.z, 0.18 + Math.random() * 0.2, 2, 1.7, 1.1, 0.02, 6);
+      }
+      for (let i = 0; i < 8; i++) {
+        _v1.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize().multiplyScalar(1 + Math.random() * 2);
+        this.smoke.emit(pos[0], pos[1], pos[2], _v1.x, _v1.y, _v1.z, 0.9 + Math.random() * 0.5, 0.8, 2.6, 0.22, 0.2, 0.2, 0.75, 1.5, -0.2);
+      }
+      this.fire.emit(pos[0], pos[1], pos[2], 0, 0, 0, 0.12, 1.6, 2.8, 2.2, 2, 1.6, 1, 0, 0);
+      this._flash(pos, 0xfff0c0, 30, 0.15, 16);
+      return;
+    }
     _col.set(color);
     for (let i = 0; i < 26; i++) {
       _v1.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize().multiplyScalar((1 + Math.random() * 5) * r / 3.5);
@@ -768,7 +984,7 @@ export class DuelWorld {
   }
 
   drawProjectiles(list) {
-    let nd = 0, nr = 0, nb = 0;
+    let nd = 0, nr = 0, nb = 0, ng = 0, nf = 0, nw = 0;
     for (const p of list) {
       if (p.dead) continue;
       _v1.copy(p.v).normalize();
@@ -784,9 +1000,26 @@ export class DuelWorld {
       } else if (p.kind === 'bolt' && nb < 64) {
         _q.setFromUnitVectors(_v2.set(0, 0, 1), _v1);
         _m4.compose(p.p, _q, _s.set(1, 1, 1)); this.boltMesh.setMatrixAt(nb++, _m4);
+      } else if (p.kind === 'grenade' && ng < 32) {
+        _q.setFromAxisAngle(_v2.set(1, 0, 0), p.spin * 0.4);
+        const pulse = p.age > p.life - 0.4 ? 1 + 0.35 * Math.sin(p.age * 60) : 1;
+        _m4.compose(p.p, _q, _s.set(pulse, pulse, pulse)); this.grenadeMesh.setMatrixAt(ng++, _m4);
+        if (!p.rest || Math.random() < 0.3) this.fire.emit(p.p.x, p.p.y, p.p.z, 0, 0.5, 0, 0.2, 0.35, 0.05, 1.8, 0.7, 0.25, 0.9, 0, 0);
+      } else if (p.kind === 'flak' && nf < 48) {
+        _q.setFromUnitVectors(_v2.set(0, 0, 1), _v1);
+        _m4.compose(p.p, _q, _s.set(1, 1, 1)); this.flakMesh.setMatrixAt(nf++, _m4);
+        this.fire.emit(p.p.x, p.p.y, p.p.z, 0, 0, 0, 0.08, 0.3, 0.05, 1.8, 1.6, 1.0, 0.8, 0, 0);
+      } else if (p.kind === 'well' && nw < 16) {
+        _q.setFromAxisAngle(_UP, p.spin);
+        _m4.compose(p.p, _q, _s.set(1, 1, 1)); this.wellMesh.setMatrixAt(nw++, _m4);
+        for (let k = 0; k < 2; k++) { const a = p.spin + k * Math.PI; this.fire.emit(p.p.x + Math.cos(a) * 0.6, p.p.y, p.p.z + Math.sin(a) * 0.6, -Math.cos(a) * 2, 0, -Math.sin(a) * 2, 0.25, 0.3, 0.05, 1.2, 0.7, 2.0, 0.9, 0, 0); }
       }
     }
     this.discMesh.count = nd; this.rocketMesh.count = nr; this.boltMesh.count = nb;
+    this.grenadeMesh.count = ng; this.flakMesh.count = nf; this.wellMesh.count = nw;
+    if (ng) this.grenadeMesh.instanceMatrix.needsUpdate = true;
+    if (nf) this.flakMesh.instanceMatrix.needsUpdate = true;
+    if (nw) this.wellMesh.instanceMatrix.needsUpdate = true;
     if (nd) this.discMesh.instanceMatrix.needsUpdate = true;
     if (nr) this.rocketMesh.instanceMatrix.needsUpdate = true;
     if (nb) this.boltMesh.instanceMatrix.needsUpdate = true;
@@ -797,6 +1030,19 @@ export class DuelWorld {
     this.time += dt;
     this.skyU.uTime.value = this.time; this.cloudU.uTime.value = this.time;
     this.barrierU.uTime.value = this.time;
+    if (this.liftU) this.liftU.uTime.value = this.time;
+    // updraft motes rising through each column
+    if (this.liftFx) for (const f of this.liftFx) {
+      const L = f.L;
+      if (this.camera.position.distanceToSquared(f.g.position) > 140 * 140) continue;
+      f.acc += dt * (6 + (L.y1 - L.y0) * 0.4);
+      while (f.acc > 1) {
+        f.acc -= 1;
+        const a = Math.random() * Math.PI * 2, d = Math.random() * L.r * 0.85;
+        this.fire.emit(L.x + Math.cos(a) * d, L.y0 + 0.2, L.z + Math.sin(a) * d, 0, 13, 0, (L.y1 - L.y0 + 2) / 13, 0.16, 0.08, 0.6, 1.4, 1.8, 0.7, 0, 0);
+      }
+    }
+    if (this.hazardRim) this.hazardRim.material.opacity = 0.65 + 0.35 * Math.sin(this.time * 5);
     this.barrierU.uFlash.value = Math.max(0, this.barrierU.uFlash.value - dt * 2.5);
     if (focus) this.barrierU.uFocus.value.copy(focus);
     this._updatePilots(dt);

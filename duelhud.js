@@ -3,14 +3,14 @@
 // cooldown, weapon slots + ammo, round pips + timer, power-up timers, rival health, off-screen rival arrow,
 // damage-direction arcs, speed lines and centre announcements. One 2D canvas + a few DOM nodes.
 import * as THREE from 'three';
-import { DUEL_WEAPONS, WEAPON_ORDER } from './duelweapons.js';
+import { DUEL_WEAPONS, WEAPON_SLOTS, SLOT_NAMES } from './duelweapons.js';
 import { MOVE } from './duelpilot.js';
 import { POWER_NAMES } from './duelrules.js';
 
 const AMBER = '#ffb347', CYAN = '#5fe8ff', RED = '#ff4a3d', INK = '#e9e2d4', DIM = '#8a8478';
 const ME = '#44ccff', RIVAL = '#ff5533';
 const POWER_HEX = { over: '#ff6a3a', aegis: '#4fe3ff', haste: '#b6ff3a' };
-const ITEM_HEX = { arc: '#7fe9ff', smg: '#b8ff6a', scatter: '#ff9a3c', disc: '#d88cff', swarm: '#ffd04a', rail: '#5cf2ff' };
+const ITEM_HEX = { arc: '#7fe9ff', smg: '#b8ff6a', scatter: '#ff9a3c', disc: '#d88cff', swarm: '#ffd04a', rail: '#5cf2ff', helix: '#6affd8', coil: '#9fd0ff', vortex: '#b06cff', lobber: '#ff6a2a', flak: '#ffe08a' };
 const _v = new THREE.Vector3(), _f = new THREE.Vector3();
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
@@ -42,7 +42,8 @@ export class DuelHUD {
     this.feedEl = document.createElement('div'); this.feedEl.className = 'dh-feed'; root.appendChild(this.feedEl);
     this.hintEl = document.createElement('div'); this.hintEl.className = 'dh-hint';
     this.hintEl.innerHTML = `<kbd>WASD</kbd> move · <kbd>Shift</kbd> sprint / air-dash · double-tap a direction: dash · <kbd>Ctrl</kbd>/<kbd>C</kbd> slide<br>
-      <kbd>Space</kbd> jump · hold: <b>JETPACK</b> · at a wall: kick off · <kbd>E</kbd> grapple · <kbd>1</kbd>–<kbd>6</kbd>/wheel weapons · <kbd>Q</kbd> last weapon · <kbd>V</kbd> 1st/3rd person`;
+      <kbd>Space</kbd> jump · hold: <b>JETPACK</b> · at a wall: kick off · <kbd>E</kbd> grapple · <kbd>1</kbd>–<kbd>6</kbd> weapon groups (again: next in group) · wheel · <kbd>Q</kbd> last weapon<br>
+      Glowing <b>updraft columns</b> lift you between tiers · railings stop accidental falls · only the striped <b>hazard gaps</b> open onto the clouds`;
     root.appendChild(this.hintEl);
     setTimeout(() => { this.hintEl.style.opacity = '0'; }, 14000);
     document.body.appendChild(root);
@@ -144,11 +145,23 @@ export class DuelHUD {
       ctx.strokeStyle = `rgba(255,60,40,${a})`; ctx.lineWidth = 6;
       ctx.beginPath(); ctx.arc(cx, cy, 110, ang - Math.PI / 2 - 0.3, ang - Math.PI / 2 + 0.3); ctx.stroke();
     }
-    // ---- rival: health bar when visible, off-screen arrow
-    if (S.rival && R && R.phase !== 'over') this._rival(ctx, S, W, H, cam);
+    // ---- rival(s): health bar when visible, off-screen arrow; teammates marked through walls
+    if (R && R.phase !== 'over') {
+      if (S.rivals) for (const r of S.rivals) this._marker(ctx, S, W, H, cam, r.pilot, r.name, r.color || RIVAL, r.visible, r.ally);
+      else if (S.rival) this._marker(ctx, S, W, H, cam, S.rival, S.names[1] || 'RIVAL', RIVAL, S.rivalVisible, false);
+    }
     this._vitals(ctx, P, W, H);
     this._weapons(ctx, A, W, H);
-    if (R) this._round(ctx, R, S, W, H);
+    if (R) { if (S.brawl) this._brawlTop(ctx, R, S, W); else this._round(ctx, R, S, W, H); }
+    if (S.respawnIn != null || S.spectating || S.specNote) {
+      ctx.textAlign = 'center'; ctx.font = 'bold 15px ui-monospace, Menlo, monospace'; ctx.fillStyle = AMBER;
+      let y = H * 0.68;
+      if (S.respawnIn != null && S.respawnIn > 0) { ctx.fillText(`RESPAWN IN ${S.respawnIn.toFixed(1)}`, W / 2, y); y += 20; }
+      ctx.font = '12px ui-monospace, Menlo, monospace'; ctx.fillStyle = INK;
+      if (S.spectating) { ctx.fillText(`SPECTATING ${String(S.spectating).toUpperCase()} · SPACE: NEXT PILOT`, W / 2, y); y += 16; }
+      if (S.specNote) { ctx.fillStyle = DIM; ctx.fillText(S.specNote, W / 2, y); }
+    }
+    if (S.scoreboard) this._scoreboard(ctx, S, W, H);
     if (S.online) {
       ctx.font = '11px ui-monospace, Menlo, monospace'; ctx.textAlign = 'right'; ctx.fillStyle = DIM;
       ctx.fillText(`PING ${S.ping == null ? '—' : S.ping + ' ms'}${S.path ? ' · ' + S.path : ''}`, W - 14, H - 10);
@@ -194,6 +207,44 @@ export class DuelHUD {
           if (s) { ctx.strokeStyle = col; ctx.lineWidth = 2; const b = 22; ctx.strokeRect(s.x - b, s.y - b, b * 2, b * 2); ctx.font = 'bold 10px ui-monospace, Menlo, monospace'; ctx.fillStyle = col; ctx.textAlign = 'center'; ctx.fillText('LOCK', s.x, s.y - b - 4); }
         }
         break;
+      case 'helix': {
+        // twin arcs; the outer ring fills as the beam ramps on a target
+        const rp = A.firing && P._helix ? (P._helix.ramp || 0) : 0;
+        ctx.arc(cx, cy, 1.6, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(cx, cy, 14, -0.9, 0.9); ctx.stroke();
+        ctx.beginPath(); ctx.arc(cx, cy, 14, Math.PI - 0.9, Math.PI + 0.9); ctx.stroke();
+        if (rp > 0) { ctx.beginPath(); ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.arc(cx, cy, 19, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * rp); ctx.stroke(); }
+        break;
+      }
+      case 'coil': {
+        // lightning glyph + lock bracket on the chain target
+        ctx.moveTo(cx - 3, cy - 12); ctx.lineTo(cx + 2, cy - 2); ctx.lineTo(cx - 2, cy + 1); ctx.lineTo(cx + 3, cy + 12); ctx.stroke();
+        ctx.beginPath(); ctx.arc(cx, cy, 22, 0, Math.PI * 2); ctx.strokeStyle = 'rgba(255,255,255,.25)'; ctx.lineWidth = 1; ctx.stroke();
+        if (S.chainLock) {
+          const s = this._project(_v.set(S.chainLock.position.x, S.chainLock.position.y + 1.1, S.chainLock.position.z), S.camera);
+          if (s) { ctx.strokeStyle = col; ctx.lineWidth = 2; const b = 16; ctx.beginPath(); for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { ctx.moveTo(s.x + sx * b, s.y + sy * (b - 6)); ctx.lineTo(s.x + sx * b, s.y + sy * b); ctx.lineTo(s.x + sx * (b - 6), s.y + sy * b); } ctx.stroke(); }
+        }
+        break;
+      }
+      case 'vortex':
+        ctx.arc(cx, cy, 2, 0, Math.PI * 2); ctx.fill();
+        for (let k = 0; k < 3; k++) { const a0 = k * Math.PI * 2 / 3 + performance.now() / 400; ctx.beginPath(); ctx.arc(cx, cy, 15, a0, a0 + 1.2); ctx.stroke(); }
+        break;
+      case 'lobber': {
+        // arc ladder: drop marks below the centre for lobbing at range
+        ctx.arc(cx, cy, 1.8, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(cx - 12, cy); ctx.lineTo(cx - 5, cy); ctx.moveTo(cx + 5, cy); ctx.lineTo(cx + 12, cy); ctx.stroke();
+        ctx.lineWidth = 1.5;
+        for (let i = 1; i <= 3; i++) { const y = cy + i * 9, w = 8 - i * 1.5; ctx.beginPath(); ctx.moveTo(cx - w, y); ctx.lineTo(cx + w, y); ctx.stroke(); }
+        break;
+      }
+      case 'flak':
+        // proximity ring with four ticks
+        ctx.arc(cx, cy, 16, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath();
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { ctx.moveTo(cx + dx * 9, cy + dy * 9); ctx.lineTo(cx + dx * 14, cy + dy * 14); }
+        ctx.stroke(); ctx.beginPath(); ctx.arc(cx, cy, 1.5, 0, Math.PI * 2); ctx.fill();
+        break;
       case 'rail': {
         ctx.arc(cx, cy, 1.5, 0, Math.PI * 2); ctx.fill();
         const ch = A.charge || 0;
@@ -214,6 +265,8 @@ export class DuelHUD {
     ctx.beginPath(); ctx.arc(cx, cy, 44, Math.PI * 0.68, Math.PI * 1.32); ctx.stroke();
     ctx.strokeStyle = fuel < 0.2 ? RED : P.jetting ? '#ffd08a' : AMBER;
     ctx.beginPath(); ctx.arc(cx, cy, 44, Math.PI * 1.32 - Math.PI * 0.64 * fuel, Math.PI * 1.32); ctx.stroke();
+    if (P.lift) { ctx.font = 'bold 10px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center'; ctx.fillStyle = '#8fe6ff'; ctx.fillText('UPDRAFT', cx, cy + 72); }
+    if (P.reserve === false && !P.grounded) { ctx.font = 'bold 9px ui-monospace, Menlo, monospace'; ctx.textAlign = 'right'; ctx.fillStyle = RED; ctx.fillText('RESERVE', cx - 50, cy + 34); }
     const gcd = P.grapple ? 1 : P.grappleCd / MOVE.GRAPPLE_CD;
     ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.beginPath(); ctx.arc(cx, cy, 44, -Math.PI * 0.32, Math.PI * 0.32); ctx.stroke();
     ctx.strokeStyle = P.grapple ? '#bff4ff' : gcd <= 0 ? CYAN : 'rgba(95,232,255,.45)';
@@ -231,30 +284,38 @@ export class DuelHUD {
     }
   }
 
-  _rival(ctx, S, W, H, cam) {
-    const T = S.rival;
-    if (T.alive === false) return;
+  _marker(ctx, S, W, H, cam, T, name, COL, visible, ally) {
+    if (!T || T.alive === false) return;
     _v.set(T.position.x, T.position.y + 2.1, T.position.z);
     const p = _v.clone().project(cam);
     cam.getWorldDirection(_f);
     const ahead = _f.dot(_v.clone().sub(cam.position)) > 0;
     const on = ahead && Math.abs(p.x) < 0.95 && Math.abs(p.y) < 0.92;
-    if (on && S.rivalVisible) {
+    if (on && visible) {
       const x = (p.x * 0.5 + 0.5) * W, y = (-p.y * 0.5 + 0.5) * H;
       const w = 54, hp = clamp(T.hp / MOVE.HP, 0, 1), ar = clamp((T.armor || 0) / MOVE.ARMOR_MAX, 0, 1);
       ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillRect(x - w / 2 - 1, y - 9, w + 2, 8);
-      ctx.fillStyle = RIVAL; ctx.fillRect(x - w / 2, y - 8, w * hp, 4);
+      ctx.fillStyle = COL; ctx.fillRect(x - w / 2, y - 8, w * hp, 4);
       if (ar > 0) { ctx.fillStyle = '#5aa8ff'; ctx.fillRect(x - w / 2, y - 3.5, w * ar, 2); }
       if (T.aegis > 0) { ctx.strokeStyle = POWER_HEX.aegis; ctx.lineWidth = 1; ctx.strokeRect(x - w / 2 - 2, y - 10, w + 4, 10); }
-      ctx.font = '10px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center'; ctx.fillStyle = RIVAL;
-      ctx.fillText(String(S.names[1] || 'RIVAL').toUpperCase(), x, y - 13);
+      ctx.font = '10px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center'; ctx.fillStyle = COL;
+      ctx.fillText((ally ? '◆ ' : '') + String(name || 'RIVAL').toUpperCase(), x, y - 13);
+      if (ally) {
+        // teammate silhouette marker (drawn over walls): a bracket around the body
+        const fy = _v.set(T.position.x, T.position.y, T.position.z).project(cam);
+        const by = (-fy.y * 0.5 + 0.5) * H, hh = Math.max(10, by - y), hw = hh * 0.32;
+        ctx.strokeStyle = COL; ctx.globalAlpha = 0.75; ctx.lineWidth = 1.5;
+        ctx.strokeRect(x - hw, y + 2, hw * 2, hh - 2); ctx.globalAlpha = 1;
+      }
       return;
     }
+    if (ally) return; // no off-screen arrows for teammates
     if (on) {
       // occluded but on screen: small diamond marker
       const x = (p.x * 0.5 + 0.5) * W, y = (-p.y * 0.5 + 0.5) * H;
-      ctx.strokeStyle = 'rgba(255,85,51,.55)'; ctx.lineWidth = 1.5;
+      ctx.strokeStyle = COL; ctx.globalAlpha = 0.55; ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.moveTo(x, y - 6); ctx.lineTo(x + 6, y); ctx.lineTo(x, y + 6); ctx.lineTo(x - 6, y); ctx.closePath(); ctx.stroke();
+      ctx.globalAlpha = 1;
       return;
     }
     // off screen: arrow on an ellipse around the centre
@@ -264,9 +325,10 @@ export class DuelHUD {
     const rx = W * 0.42, ry = H * 0.4;
     const x = W / 2 + Math.cos(ang) * rx, y = H / 2 + Math.sin(ang) * ry;
     ctx.save(); ctx.translate(x, y); ctx.rotate(ang);
-    ctx.fillStyle = S.rivalVisible ? RIVAL : 'rgba(255,85,51,.55)';
+    ctx.fillStyle = COL; ctx.globalAlpha = visible ? 1 : 0.55;
     ctx.beginPath(); ctx.moveTo(14, 0); ctx.lineTo(-6, -9); ctx.lineTo(-2, 0); ctx.lineTo(-6, 9); ctx.closePath(); ctx.fill();
     ctx.restore();
+    ctx.globalAlpha = 1;
     const d = S.pilot.position.distanceTo(T.position);
     ctx.font = '10px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(255,140,110,.85)';
     ctx.fillText(Math.round(d) + 'm', x - Math.cos(ang) * 22, y - Math.sin(ang) * 22 + 3);
@@ -306,20 +368,25 @@ export class DuelHUD {
   }
 
   _weapons(ctx, A, W, H) {
-    const bw = 74, bh = 40, gap = 5, n = WEAPON_ORDER.length;
-    const x0 = W - 18 - n * (bw + gap) + gap, y = H - 18 - bh;
-    WEAPON_ORDER.forEach((k, i) => {
-      const D = DUEL_WEAPONS[k], x = x0 + i * (bw + gap);
-      const own = A.owned[k], cur = A.cur === k, ammo = A.ammo[k];
-      ctx.fillStyle = cur ? 'rgba(255,179,71,.16)' : 'rgba(8,10,14,.55)'; ctx.fillRect(x, y, bw, bh);
-      ctx.strokeStyle = cur ? AMBER : own ? 'rgba(255,255,255,.18)' : 'rgba(255,255,255,.06)'; ctx.lineWidth = cur ? 2 : 1; ctx.strokeRect(x + 0.5, y + 0.5, bw - 1, bh - 1);
-      ctx.font = '9px ui-monospace, Menlo, monospace'; ctx.textAlign = 'left'; ctx.fillStyle = own ? DIM : 'rgba(138,132,120,.4)';
-      ctx.fillText(String(i + 1), x + 4, y + 11);
-      ctx.font = `bold ${cur ? 11 : 10}px ui-monospace, Menlo, monospace`; ctx.fillStyle = own ? (cur ? '#fff3dc' : ITEM_HEX[k]) : 'rgba(233,226,212,.25)';
-      ctx.fillText(D.short, x + 14, y + 12);
-      ctx.font = 'bold 15px ui-monospace, Menlo, monospace'; ctx.textAlign = 'right';
-      ctx.fillStyle = !own ? 'rgba(233,226,212,.2)' : ammo === Infinity ? INK : ammo <= 0 ? RED : INK;
-      ctx.fillText(!own ? '—' : ammo === Infinity ? '∞' : String(ammo), x + bw - 6, y + bh - 8);
+    // six slot groups (keys 1–6); stacked boxes inside a group (press the key again to cycle)
+    const bw = 66, bh = 30, gap = 5, n = WEAPON_SLOTS.length;
+    const x0 = W - 18 - n * (bw + gap) + gap, yb = H - 18;
+    WEAPON_SLOTS.forEach((g, gi) => {
+      const x = x0 + gi * (bw + gap);
+      const anyOwn = g.some((k) => A.owned[k]);
+      ctx.font = '9px ui-monospace, Menlo, monospace'; ctx.textAlign = 'left'; ctx.fillStyle = anyOwn ? DIM : 'rgba(138,132,120,.4)';
+      ctx.fillText(`${gi + 1} ${SLOT_NAMES[gi]}`, x + 2, yb - g.length * (bh + 3) - 4);
+      g.forEach((k, j) => {
+        const D = DUEL_WEAPONS[k], y = yb - (g.length - j) * (bh + 3);
+        const own = A.owned[k], cur = A.cur === k, ammo = A.ammo[k];
+        ctx.fillStyle = cur ? 'rgba(255,179,71,.16)' : 'rgba(8,10,14,.55)'; ctx.fillRect(x, y, bw, bh);
+        ctx.strokeStyle = cur ? AMBER : own ? 'rgba(255,255,255,.18)' : 'rgba(255,255,255,.06)'; ctx.lineWidth = cur ? 2 : 1; ctx.strokeRect(x + 0.5, y + 0.5, bw - 1, bh - 1);
+        ctx.font = `bold ${cur ? 10 : 9}px ui-monospace, Menlo, monospace`; ctx.textAlign = 'left'; ctx.fillStyle = own ? (cur ? '#fff3dc' : ITEM_HEX[k]) : 'rgba(233,226,212,.25)';
+        ctx.fillText(D.short, x + 5, y + 12);
+        ctx.font = 'bold 13px ui-monospace, Menlo, monospace'; ctx.textAlign = 'right';
+        ctx.fillStyle = !own ? 'rgba(233,226,212,.2)' : ammo === Infinity ? INK : ammo <= 0 ? RED : INK;
+        ctx.fillText(!own ? '—' : ammo === Infinity ? '∞' : String(ammo), x + bw - 5, y + bh - 5);
+      });
     });
   }
 
@@ -344,8 +411,54 @@ export class DuelHUD {
       ctx.textAlign = 'center'; ctx.font = 'bold 11px ui-monospace, Menlo, monospace';
       if (R.power.up) { ctx.fillStyle = POWER_HEX[R.power.kind]; ctx.fillText(`◆ ${POWER_NAMES[R.power.kind]} IS UP ◆`, cx, y + 44); }
       else { const left = Math.max(0, R.power.next - R.clock); if (left < 10) { ctx.fillStyle = DIM; ctx.fillText(`${POWER_NAMES[R.power.kind]} IN ${Math.ceil(left)}`, cx, y + 44); } }
+      if (S.aliveN) { ctx.font = '10px ui-monospace, Menlo, monospace'; ctx.fillStyle = DIM; const me = S.myTeam === 'red' ? 1 : 0; ctx.fillText(`ALIVE ${S.aliveN[me]} v ${S.aliveN[1 - me]}`, cx, y + 70); }
       if (S.dmgRace && t < 20) { ctx.font = '10px ui-monospace, Menlo, monospace'; ctx.fillStyle = DIM; ctx.fillText(`DAMAGE ${Math.round(S.dmgRace[0])} – ${Math.round(S.dmgRace[1])}`, cx, y + 58); }
     }
+  }
+
+  /** Brawl: timer, kill limit, my kills and the leader. */
+  _brawlTop(ctx, R, S, W) {
+    const cx = W / 2, y = 26, B = S.brawl;
+    ctx.fillStyle = 'rgba(8,10,14,.6)'; ctx.fillRect(cx - 190, y - 18, 380, 44);
+    ctx.font = 'bold 22px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center';
+    const t = Math.max(0, R.phase === 'live' ? R.t : R.phase === 'countdown' ? 300 : 0);
+    ctx.fillStyle = R.phase === 'live' && t < 30 ? RED : INK;
+    ctx.fillText(`${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`, cx, y + 8);
+    ctx.font = '9px ui-monospace, Menlo, monospace'; ctx.fillStyle = DIM;
+    ctx.fillText(`BRAWL · FIRST TO ${B.limit} KILLS`, cx, y + 22);
+    ctx.font = 'bold 12px ui-monospace, Menlo, monospace';
+    ctx.textAlign = 'right'; ctx.fillStyle = ME; ctx.fillText(`YOU ${B.mine}`, cx - 70, y + 6);
+    const lead = B.rows.find((r) => !r.me) || null;
+    const top = B.rows[0];
+    ctx.textAlign = 'left'; ctx.fillStyle = RIVAL;
+    if (top && !top.me) ctx.fillText(`${String(top.name).toUpperCase().slice(0, 10)} ${top.k}`, cx + 70, y + 6);
+    else if (lead) ctx.fillText(`NEXT ${String(lead.name).toUpperCase().slice(0, 8)} ${lead.k}`, cx + 70, y + 6);
+    if (R.phase === 'live') {
+      ctx.textAlign = 'center'; ctx.font = 'bold 11px ui-monospace, Menlo, monospace';
+      if (R.power.up) { ctx.fillStyle = POWER_HEX[R.power.kind]; ctx.fillText(`◆ ${POWER_NAMES[R.power.kind]} IS UP ◆`, cx, y + 44); }
+    }
+  }
+
+  /** Tab scoreboard (multi-player online). */
+  _scoreboard(ctx, S, W, H) {
+    const rows = S.scoreboard, w = Math.min(460, W - 32), rh = 22, h = 40 + rows.length * rh;
+    const x = (W - w) / 2, y = Math.max(70, H * 0.25);
+    ctx.fillStyle = 'rgba(8,10,14,.86)'; ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = 'rgba(255,179,71,.35)'; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+    ctx.font = '10px ui-monospace, Menlo, monospace'; ctx.fillStyle = DIM; ctx.textAlign = 'left';
+    ctx.fillText('PILOT', x + 12, y + 18);
+    ctx.textAlign = 'right';
+    const cols = [w - 190, w - 140, w - 80, w - 14];
+    ['KILLS', 'DEATHS', 'DAMAGE', 'PING'].forEach((t, i) => ctx.fillText(t, x + cols[i], y + 18));
+    rows.forEach((r, i) => {
+      const ry = y + 40 + i * rh;
+      if (r.me) { ctx.fillStyle = 'rgba(68,204,255,.1)'; ctx.fillRect(x + 4, ry - 15, w - 8, rh - 2); }
+      ctx.font = `${r.me ? 'bold ' : ''}12px ui-monospace, Menlo, monospace`; ctx.textAlign = 'left';
+      ctx.fillStyle = r.team === 'blue' ? ME : r.team === 'red' ? RIVAL : r.me ? ME : INK;
+      ctx.fillText(String(r.name).toUpperCase().slice(0, 14) + (r.spec ? ' (SPEC)' : ''), x + 12, ry);
+      ctx.textAlign = 'right'; ctx.fillStyle = INK;
+      [r.k, r.d, r.dmg, r.ping == null ? '—' : r.me ? '—' : r.ping].forEach((v, k) => ctx.fillText(String(v), x + cols[k], ry));
+    });
   }
 
   dispose() { window.removeEventListener('resize', this._onResize); this.root.remove(); this.style.remove(); }

@@ -3,7 +3,7 @@
 // dashes, occasional grapples and led, difficulty-scaled aim. Pure logic: drives a DuelPilot like a player would.
 import * as THREE from 'three';
 import { DuelPilot, MOVE } from './duelpilot.js';
-import { DUEL_WEAPONS, projSpeed } from './duelweapons.js';
+import { DUEL_WEAPONS, WEAPON_ORDER, projSpeed } from './duelweapons.js';
 
 export const BOT_LEVELS = {
   easy: { name: 'ROOKIE', reaction: 0.42, aimErr: 2.8, turn: 230, cone: 4.5, lead: 0.55, strafe: 0.55, dashOnHit: 0.12, dashRand: 0.0, jetDodge: 0.1, grapple: 0.15, railMin: 0.55, hunt: 6, pickSmart: 0.5, burst: 0.6 },
@@ -59,8 +59,59 @@ export function worldToLocal(wx, wz, yaw) {
   return [wx * rx + wz * rz, wx * fx + wz * fz];
 }
 
+// ------------------------------------------------------------------------------------------------ lift riding
+/** Steering for an updraft ride from the column base to a landing node `to`: step in, ride up, step off at the top. */
+export function liftSteer(P, lift, to) {
+  const p = P.position;
+  const inCol = Math.hypot(p.x - lift.x, p.z - lift.z) < lift.r;
+  if (P.grounded && Math.abs(p.y - lift.y0) < 0.6 && (!inCol || Math.hypot(P.velocity.x, P.velocity.z) > 3)) {
+    // walk in, slowing down near the column so momentum doesn't carry us straight through it
+    const s = steerToward(P, [lift.x, lift.y0, lift.z], {});
+    const d = Math.hypot(p.x - lift.x, p.z - lift.z);
+    if (d < 4) { const k = Math.max(0.2, d / 4); s.wx *= k; s.wz *= k; }
+    return s;
+  }
+  if (p.y < to.y + 0.9 && (inCol || P.lift)) {
+    // ride: hold the centre of the column
+    const dx = lift.x - p.x, dz = lift.z - p.z, d = Math.hypot(dx, dz);
+    const sp = Math.min(4, d * 3), vx = d > 1e-3 ? dx / d * sp : 0, vz = d > 1e-3 ? dz / d * sp : 0;
+    const dvx = vx - P.velocity.x, dvz = vz - P.velocity.z, dl = Math.hypot(dvx, dvz);
+    return { wx: dl > 1e-3 ? dvx / Math.max(1, dl) : 0, wz: dl > 1e-3 ? dvz / Math.max(1, dl) : 0, jump: false, jet: false, dash: false };
+  }
+  if (P.grounded && P.groundKind === 'rail') {
+    // perched on a railing at the top: keep walking away from the column, off the rail
+    const dx = to.x - lift.x, dz = to.z - lift.z, d = Math.hypot(dx, dz) || 1;
+    return { wx: dx / d, wz: dz / d, jump: false, jet: false, dash: false };
+  }
+  const s = steerToward(P, [to.x, to.y, to.z], { fly: true });
+  if (p.y > to.y + 0.3) s.jet = P.velocity.y < -6; // glide off the top, cushion only if dropping hard
+  return s;
+}
+
 // ------------------------------------------------------------------------------------------------ nav graph
 const NAV_CACHE = new Map();
+
+/** Binary min-heap keyed by .f */
+class Heap {
+  constructor() { this.a = []; }
+  get size() { return this.a.length; }
+  push(x) { const a = this.a; a.push(x); let i = a.length - 1; while (i > 0) { const j = (i - 1) >> 1; if (a[j].f <= x.f) break; a[i] = a[j]; i = j; } a[i] = x; }
+  pop() {
+    const a = this.a, top = a[0], last = a.pop();
+    if (a.length) {
+      let i = 0; const n = a.length;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1; let m = i, mf = last.f;
+        if (l < n && a[l].f < mf) { m = l; mf = a[l].f; }
+        if (r < n && a[r].f < mf) { m = r; mf = a[r].f; }
+        if (m === i) break;
+        a[i] = a[m]; i = m;
+      }
+      a[i] = last;
+    }
+    return top;
+  }
+}
 
 export class DuelNav {
   constructor(arena) {
@@ -77,7 +128,7 @@ export class DuelNav {
   build() {
     const A = this.arena;
     const t0 = Date.now();
-    // ---- nodes: grid samples on every standable top
+    // ---- nodes: grid samples on every standable top, stair steps, items / power / spawns, pads, lift bases
     const nodes = this.nodes = [];
     for (const b of A.surfaces()) {
       const w = b.x1 - b.x0, d = b.z1 - b.z0;
@@ -88,67 +139,132 @@ export class DuelNav {
         this._addNode(x, b.y1, z, b);
       }
     }
-    // item / power / pad / spawn spots get their own nodes
+    for (const s of A.steps || []) this._addNode(s[0], s[1], s[2], null, { step: true });
     for (const it of A.items) this._addNode(it.p[0], it.p[1], it.p[2], null, { item: it.id });
     this._addNode(A.power.p[0], A.power.p[1], A.power.p[2], null, { power: true });
     for (const s of A.spawns) this._addNode(s.p[0], s.p[1], s.p[2], null);
     for (const pad of A.pads) this._addNode(pad.p[0], pad.p[1], pad.p[2], null, { pad: pad.id }, true);
+    for (const l of A.lifts || []) this._addNode(l.x, l.y0, l.z, null, { lift: l.id }, true);
+    for (const l of A.lifts || []) for (const q of this._liftExits(l)) this._addNode(q[0], q[1], q[2], null, { liftExit: l.id });
+    for (const pad of A.pads) this._addNode(pad.t[0], pad.t[1], pad.t[2], null, { padLand: pad.id });
     for (const n of nodes) n.out = [];
-    // ---- walk links
+    const special = (n) => n.pad !== undefined || n.lift !== undefined;
+    // ---- walk links (you can walk onto a pad / into a lift, never "walk off" one)
     for (let i = 0; i < nodes.length; i++) for (let j = i + 1; j < nodes.length; j++) {
       const a = nodes[i], b = nodes[j];
       const hd = Math.hypot(a.x - b.x, a.z - b.z);
       if (hd > 7.5 || Math.abs(a.y - b.y) > 0.6) continue;
+      if (special(a) && special(b)) continue;
       if (!this._walkable(a, b)) continue;
-      if (a.pad === undefined) this._link(b, a, 'walk', hd / MOVE.RUN);
-      if (b.pad === undefined) this._link(a, b, 'walk', hd / MOVE.RUN);
+      if (!special(b)) this._link(b, a, 'walk', hd / MOVE.RUN);
+      if (!special(a)) this._link(a, b, 'walk', hd / MOVE.RUN);
     }
-    // ---- pad links (simulate the launch, land on the nearest node)
     const sim = new DuelPilot(A, { id: 'navsim' });
-    for (const n of nodes) {
-      if (n.pad === undefined) continue;
-      const pad = A.pads[n.pad];
-      sim.reset({ p: [pad.p[0], pad.p[1] + 0.02, pad.p[2]], yaw: 0 });
-      let t = 0;
-      for (; t < 5; t += 1 / 30) { sim.update(1 / 30, {}); sim.events.length = 0; if (t > 0.4 && sim.grounded && sim.speed < 0.5) break; if (!sim.alive) break; }
-      if (!sim.alive) continue;
-      const land = this.nearest(sim.position.x, sim.position.y, sim.position.z, 3, (m) => m.pad === undefined && Math.abs(m.y - sim.position.y) < 0.3);
-      if (land) this._link(n, land, 'pad', t + 0.2);
-    }
-    // ---- jet links between surfaces (closest node pairs), validated by simulating the flight controller
-    const surf = new Map();
-    for (const n of nodes) if (n.box && n.pad === undefined) { if (!surf.has(n.box)) surf.set(n.box, []); surf.get(n.box).push(n); }
-    const boxes = [...surf.keys()];
-    let tried = 0, ok = 0;
-    for (const ba of boxes) for (const bb of boxes) {
-      if (ba === bb) continue;
-      const dy = bb.y1 - ba.y1;
-      if (dy > 24 || dy < -30) continue;
-      // closest pair of nodes between the two surfaces
-      let best = null, bd = Infinity;
-      for (const a of surf.get(ba)) for (const b of surf.get(bb)) {
-        const d = Math.hypot(a.x - b.x, a.z - b.z);
-        if (d < bd) { bd = d; best = [a, b]; }
+    const coarse = MOVE.STEP; MOVE.STEP = 1 / 60; // nav validation flights run the pilot at a coarser physics step
+    try {
+      // ---- pad links (simulate the launch, land on the nearest node)
+      for (const n of nodes) {
+        if (n.pad === undefined) continue;
+        const pad = A.pads[n.pad];
+        sim.reset({ p: [pad.p[0], pad.p[1] + 0.02, pad.p[2]], yaw: 0 });
+        let t = 0;
+        for (; t < 5; t += 1 / 30) { sim.update(1 / 30, {}); sim.events.length = 0; if (t > 0.4 && sim.grounded && sim.speed < 0.5) break; if (!sim.alive) break; }
+        if (!sim.alive) continue;
+        const land = this.nearest(sim.position.x, sim.position.y, sim.position.z, 3, (m) => !special(m) && Math.abs(m.y - sim.position.y) < 0.3);
+        if (land) this._link(n, land, 'pad', t + 0.2);
       }
-      if (!best || bd > 30) continue;
-      const [a, b] = best;
-      if (a.out.some((e) => e.to === b)) continue;
-      // already walk-connected through a short chain? skip trivially adjacent same-height neighbours
-      if (Math.abs(dy) < 0.6 && bd < 7.5 && this._walkable(a, b)) continue;
-      tried++;
-      const t = this.simulateHop(sim, a, b);
-      if (t > 0 && sim.fuel > 6) { ok++; const e = this._link(a, b, 'jet', t * 1.15 + 0.3 + Math.max(0, dy) * 0.03); e.fuel = 100 - sim.fuel; }
-    }
-    this.stats = { nodes: nodes.length, edges: this.edges.length, jetTried: tried, jetOk: ok, ms: Date.now() - t0 };
+      // ---- lift links: ride from the base and step off onto every tier the column passes (one landing per surface)
+      for (const n of nodes) {
+        if (n.lift === undefined) continue;
+        const L = A.lifts[n.lift];
+        const byBox = new Map();
+        for (const m of nodes) {
+          if (m.liftExit === L.id) { byBox.set(m, { m, hd: 0 }); continue; }
+          if (special(m) || m.y < L.y0 + 2 || m.y > L.y1 + 0.6) continue;
+          const hd = Math.hypot(m.x - L.x, m.z - L.z);
+          if (hd < L.r + 0.5 || hd > L.r + 5 || A.pointInside(m.x, m.y + 0.5, m.z, 0.65)) continue;
+          if (!A.lineOfSight([L.x, m.y + 1.9, L.z], [m.x, m.y + 1.2, m.z])) continue;
+          const key = m.box || m;
+          const cur = byBox.get(key);
+          if (!cur || hd < cur.hd) byBox.set(key, { m, hd });
+        }
+        for (const { m } of byBox.values()) {
+          const t = this.simulateLift(sim, L, m);
+          if (t > 0) this._link(n, m, 'lift', t + 0.2);
+        }
+      }
+      // ---- jet links between surfaces: best edge-to-edge hop per surface pair, only where the graph has no
+      // comparably fast route yet; each validated by simulating the bot's own flight controller
+      const surf = new Map();
+      for (const n of nodes) if (n.box && !special(n) && !n.step) { if (!surf.has(n.box)) surf.set(n.box, []); surf.get(n.box).push(n); }
+      const boxes = [...surf.keys()];
+      const edgeNodes = new Map();
+      for (const b of boxes) edgeNodes.set(b, surf.get(b).filter((n) => n.x - b.x0 < 2.6 || b.x1 - n.x < 2.6 || n.z - b.z0 < 2.6 || b.z1 - n.z < 2.6));
+      const cands = [];
+      const clearUp = (n, toY) => toY <= n.y + 1.9 || !A.raycast(n.x, n.y + 1.7, n.z, 0, 1, 0, toY - n.y - 1.7 + 0.8);
+      for (const ba of boxes) for (const bb of boxes) {
+        if (ba === bb) continue;
+        const dy = bb.y1 - ba.y1;
+        if (dy > 13 || dy < -30) continue;
+        const gx = Math.max(0, ba.x0 - bb.x1, bb.x0 - ba.x1), gz = Math.max(0, ba.z0 - bb.z1, bb.z0 - ba.z1);
+        if (Math.hypot(gx, gz) > 16) continue;
+        let best = null, bs = Infinity;
+        for (const b of edgeNodes.get(bb)) for (const a of surf.get(ba)) {
+          const hd = Math.hypot(a.x - b.x, a.z - b.z);
+          if (hd < 1.5 || hd > 16) continue;
+          const sc = hd + Math.max(0, dy) * 0.5;
+          if (sc >= bs) continue;
+          if (!clearUp(a, Math.max(a.y, b.y) + 2.5) || !clearUp(b, Math.max(a.y, b.y) + 2)) continue;
+          bs = sc; best = [a, b, hd];
+        }
+        if (best) cands.push({ a: best[0], b: best[1], hd: best[2], dy, sc: bs });
+      }
+      cands.sort((p, r) => p.sc - r.sc);
+      let tried = 0, ok = 0;
+      for (const c of cands) {
+        if (tried >= 900) break;
+        const est = c.hd / 9 + Math.max(0, c.dy) / 7 + 0.6;
+        if (this.costWithin(c.a, c.b, est * 2 + 3)) continue;
+        tried++;
+        const t = this.simulateHop(sim, c.a, c.b);
+        if (t > 0 && sim.fuel > 6) { ok++; const e = this._link(c.a, c.b, 'jet', t * 1.5 + 0.8 + Math.max(0, c.dy) * 0.05); e.fuel = 100 - sim.fuel; }
+      }
+      this.stats = { nodes: nodes.length, edges: this.edges.length, jetCands: cands.length, jetTried: tried, jetOk: ok, ms: 0 };
+    } finally { MOVE.STEP = coarse; }
+    this.stats.ms = Date.now() - t0;
     return this;
+  }
+
+  /** Step-off points for an updraft column: the closest clear standable spot on each tier it passes. */
+  _liftExits(L) {
+    const A = this.arena, out = [];
+    const heights = [...new Set(A.surfaces().filter((b) => b.y1 >= L.y0 + 2 && b.y1 <= L.y1 + 0.01 &&
+      Math.max(0, b.x0 - L.x, L.x - b.x1) < L.r + 3.5 && Math.max(0, b.z0 - L.z, L.z - b.z1) < L.r + 3.5).map((b) => b.y1))];
+    for (const y of heights) {
+      let best = null;
+      for (let d = L.r + 1.2; d <= L.r + 4.2 && !best; d += 0.5) {
+        for (let k = 0; k < 24; k++) {
+          const a = k / 24 * Math.PI * 2, x = L.x + Math.cos(a) * d, z = L.z + Math.sin(a) * d;
+          if (Math.abs(A.groundY(x, z, y + 0.1, 0.3) - y) > 1e-3) continue;
+          if (A.pointInside(x, y + 0.5, z, 0.6) || A.pointInside(x, y + 1.3, z, 0.6) || A.pointInside(x, y + 1.9, z, 0.5)) continue;
+          if (!A.lineOfSight([L.x, y + 2.6, L.z], [x, y + 1.4, z])) continue;
+          if (A.liftAt(x, y + 0.05, z)) continue;
+          best = [x, y, z]; break;
+        }
+      }
+      if (best) out.push(best);
+    }
+    return out;
   }
 
   _addNode(x, y, z, box, extra, force) {
     const A = this.arena;
     if (!force) {
       if (A.pointInside(x, y + 0.3, z, 0.35) || A.pointInside(x, y + 1.0, z, 0.35) || A.pointInside(x, y + 1.7, z, 0.3)) return null;
-      // not on a pad
+      // not on a pad / in a lift column
       for (const p of A.pads) if (Math.hypot(x - p.p[0], z - p.p[2]) < 1.6 && Math.abs(y - p.p[1]) < 0.5) return null;
+      if (A.liftAt && A.liftAt(x, y + 0.05, z)) return null;
+      for (const l of A.lifts || []) if (Math.hypot(x - l.x, z - l.z) < l.r + 0.5 && y >= l.y0 - 0.3 && y <= l.y1 + 3.2) return null;
     }
     if (!box) {
       const g = A.groundY(x, z, y + 0.1, 0, 0.15);
@@ -171,9 +287,30 @@ export class DuelNav {
         if (p.id === a.pad || p.id === b.pad) continue;
         if (Math.hypot(x - p.p[0], z - p.p[2]) < 1.5 && Math.abs(y - p.p[1]) < 0.6) return false;
       }
+      for (const l of A.lifts || []) {
+        if (l.id === a.lift || l.id === b.lift) continue;
+        if (Math.hypot(x - l.x, z - l.z) < l.r + 0.5 && y >= l.y0 - 0.3 && y <= l.y1 + 3.2) return false;
+      }
     }
     for (const hy of [0.8, 1.5]) if (!A.lineOfSight([a.x, a.y + hy, a.z], [b.x, b.y + hy, b.z])) return false;
     return true;
+  }
+
+  /** Is there a route a -> b in the graph cheaper than maxCost? (bounded Dijkstra) */
+  costWithin(a, b, maxCost) {
+    const dist = new Map([[a, 0]]);
+    const H = new Heap(); H.push({ n: a, f: 0 });
+    while (H.size) {
+      const { n, f } = H.pop();
+      if (n === b) return true;
+      if (f > (dist.get(n) ?? Infinity)) continue;
+      for (const e of n.out) {
+        const g = f + e.cost;
+        if (g > maxCost || g >= (dist.get(e.to) ?? Infinity)) continue;
+        dist.set(e.to, g); H.push({ n: e.to, f: g });
+      }
+    }
+    return false;
   }
 
   /** Run the flight controller from a to b; returns the time taken, or 0 on failure. */
@@ -183,19 +320,38 @@ export class DuelNav {
     const T = [b.x, b.y, b.z];
     const dt = 1 / 30;
     let blockedT = 0;
-    for (let t = 0; t < 6; t += dt) {
+    const tMax = 3 + Math.hypot(b.x - a.x, b.z - a.z) / 8 + Math.abs(b.y - a.y) / 10;
+    for (let t = 0; t < tMax; t += dt) {
       const blocked = !A.lineOfSight([sim.position.x, sim.position.y + 1, sim.position.z], [b.x, b.y + 1, b.z]);
       const s = steerToward(sim, T, { fly: true, blocked, allowDash: true, arena: A });
       const yaw = Math.atan2(-(b.x - sim.position.x), -(b.z - sim.position.z));
       const [mx, mz] = worldToLocal(s.wx, s.wz, yaw);
       sim.update(dt, { mx, mz, yaw, jump: s.jump, jumpHeld: s.jet || s.jump, shiftEdge: s.dash });
       sim.events.length = 0;
-      if (!sim.alive) return 0;
-      if (blocked) blockedT += dt; if (blockedT > 3) return 0;
+      if (!sim.alive || sim.lift) return 0;
+      if (blocked) blockedT += dt; if (blockedT > 2) return 0;
       if (sim.grounded && t > 0.2) {
         const near = Math.hypot(sim.position.x - b.x, sim.position.z - b.z) < 1.6 && Math.abs(sim.position.y - b.y) < 0.35;
         if (near) return t;
         if (Math.abs(sim.position.y - b.y) > 0.35 && sim.position.y < b.y - 0.4 && t > 1.5 && sim.fuel < 1) return 0;
+      }
+    }
+    return 0;
+  }
+
+  /** Ride lift L from its base to node `to`; returns the time taken, or 0 on failure. */
+  simulateLift(sim, L, to) {
+    sim.reset({ p: [L.x, L.y0 + 0.02, L.z], yaw: 0 });
+    const dt = 1 / 30;
+    for (let t = 0; t < 7; t += dt) {
+      const s = liftSteer(sim, L, to);
+      const [mx, mz] = worldToLocal(s.wx, s.wz, 0);
+      sim.update(dt, { mx, mz, yaw: 0, jump: s.jump, jumpHeld: s.jet || s.jump });
+      sim.events.length = 0;
+      if (!sim.alive) return 0;
+      if (sim.grounded && t > 0.3 && sim.groundKind !== 'rail') {
+        if (Math.hypot(sim.position.x - to.x, sim.position.z - to.z) < 1.6 && Math.abs(sim.position.y - to.y) < 0.35) return t;
+        if (Math.abs(sim.position.y - to.y) > 0.35) return 0;
       }
     }
     return 0;
@@ -212,31 +368,32 @@ export class DuelNav {
   }
   /** Node the pilot stands on / next to (prefers same height + line of sight). */
   locate(p) {
-    return this.nearest(p.x, p.y, p.z, 12, (n) => n.pad === undefined && Math.abs(n.y - p.y) < 0.7 && this.arena.lineOfSight([p.x, p.y + 0.9, p.z], [n.x, n.y + 0.9, n.z]))
-      || this.nearest(p.x, p.y, p.z, Infinity, (n) => n.pad === undefined);
+    const ok = (n) => n.pad === undefined && n.lift === undefined;
+    return this.nearest(p.x, p.y, p.z, 12, (n) => ok(n) && Math.abs(n.y - p.y) < 0.7 && this.arena.lineOfSight([p.x, p.y + 0.9, p.z], [n.x, n.y + 0.9, n.z]))
+      || this.nearest(p.x, p.y, p.z, Infinity, ok);
   }
 
   /** A* from node a to node b; returns the edge list. */
   path(a, b) {
     if (!a || !b) return null;
     if (a === b) return [];
-    const open = new Map([[a.id, { n: a, g: 0, f: 0, e: null, prev: null }]]);
-    const closed = new Map();
+    const H = new Heap(), best = new Map();
     const h = (n) => Math.hypot(n.x - b.x, n.y - b.y, n.z - b.z) / 16;
-    while (open.size) {
-      let cur = null;
-      for (const r of open.values()) if (!cur || r.f < cur.f) cur = r;
-      open.delete(cur.n.id); closed.set(cur.n.id, cur);
+    const start = { n: a, g: 0, f: h(a), e: null, prev: null };
+    H.push(start); best.set(a, 0);
+    while (H.size) {
+      const cur = H.pop();
+      if (cur.g > (best.get(cur.n) ?? Infinity)) continue;
       if (cur.n === b) {
         const out = [];
         for (let r = cur; r.e; r = r.prev) out.push(r.e);
         return out.reverse();
       }
       for (const e of cur.n.out) {
-        if (closed.has(e.to.id)) continue;
         const g = cur.g + e.cost;
-        const old = open.get(e.to.id);
-        if (!old || g < old.g) open.set(e.to.id, { n: e.to, g, f: g + h(e.to), e, prev: cur });
+        if (g >= (best.get(e.to) ?? Infinity)) continue;
+        best.set(e.to, g);
+        H.push({ n: e.to, g, f: g + h(e.to), e, prev: cur });
       }
     }
     return null;
@@ -251,6 +408,12 @@ export class DuelNav {
 
 // ------------------------------------------------------------------------------------------------ bot brain
 const _v = new THREE.Vector3(), _d = new THREE.Vector3();
+/** Launch pitch that lands a projectile (speed v, gravity g) at horizontal distance dx, height dy (low arc), or null. */
+export function ballisticPitch(v, g, dx, dy) {
+  const r = v ** 4 - g * (g * dx * dx + 2 * dy * v * v);
+  if (r < 0 || dx < 1e-3) return null;
+  return Math.atan((v * v - Math.sqrt(r)) / (g * dx));
+}
 
 export class DuelBot {
   /** pilot: DuelPilot (with .arsenal); combat: DuelCombat (for fire); difficulty: 'easy'|'normal'|'ace' */
@@ -303,7 +466,7 @@ export class DuelBot {
     const dist = tAlive ? P.position.distanceTo(T.position) : 30;
     this.switchT -= dt;
     if (W && this.switchT <= 0) {
-      const best = this._bestWeapon(dist, vis);
+      const best = this._bestWeapon(dist, vis, T);
       if (best && best !== W.cur && !W.charging && !W.salvo) { W.select(best); this.switchT = 1.1 + this.rnd() * 0.6; }
     }
     // ---- goal selection & movement
@@ -312,11 +475,17 @@ export class DuelBot {
     const goal = this._chooseGoal(ctx, fight, dist);
     if (goal) { move = this._follow(dt, goal); if (move) move.src = 'follow:' + (this.path && this.path[this.pathI] ? this.path[this.pathI].type : 'none'); }
     if (fight && (!goal || this.goalKind === 'fight')) { move = this._combatMove(dt, T, dist, move); move.src = 'combat'; }
+    if (!move && P.lift) {
+      // drifting in an updraft without a plan: step off at the nearest landing near the top
+      const L = P.lift;
+      const ex = this.nav.nearest(L.x, L.y1, L.z, L.r + 6, (n) => n.liftExit === L.id) || this.nav.nearest(L.x, L.y1, L.z, L.r + 8, (n) => n.pad === undefined && n.lift === undefined && Math.abs(n.y - L.y1) < 0.6);
+      if (ex) { move = liftSteer(P, L, ex); move.src = 'liftexit'; }
+    }
     if (!move) move = { wx: 0, wz: 0, jump: false, jet: false, dash: false };
     // airborne over the void: unless a jet hop / pad ride with enough fuel is in progress, head for the best landing spot
     if (!P.grounded && !P.grapple) {
       const e = this.path && this.path[this.pathI];
-      let onHop = !!e && e.type === 'pad';
+      let onHop = !!e && (e.type === 'pad' || e.type === 'lift');
       if (e && e.type === 'jet') {
         const total = Math.max(1, Math.hypot(e.to.x - e.from.x, e.to.z - e.from.z) + Math.max(0, e.to.y - e.from.y));
         const left = Math.hypot(e.to.x - P.position.x, e.to.z - P.position.z) + Math.max(0, e.to.y - P.position.y);
@@ -408,10 +577,17 @@ export class DuelBot {
     return best || fb;
   }
 
-  _bestWeapon(d, vis) {
-    const W = this.P.arsenal;
+  _bestWeapon(d, vis, T) {
+    const W = this.P.arsenal, P = this.P;
+    const tAir = !!T && T.alive !== false && T.grounded === false;
+    const below = !!T && T.position && T.position.y < P.position.y - 2.5;
     const score = (k) => {
       if (!W.has(k)) return -1;
+      if (k === 'helix') return d < 30 ? 9 : d < 45 ? 6 : 0;
+      if (k === 'coil') return d < 18 ? 9.5 : d < 23 ? 6 : 0;
+      if (k === 'lobber') return d < 5 ? 1.5 : d < 30 ? (below ? 9.6 : 7.4) : 1;
+      if (k === 'flak') return tAir && d < 60 ? 10.5 : d < 55 ? 7 : 3;
+      if (k === 'vortex') return d < 6 ? 1.5 : d < 22 ? (T && T.grounded !== false ? 9.7 : 8.4) : d < 28 ? 7 : 2; // opener: drag a grounded foe out of cover
       if (k === 'scatter') return d < 9 ? 10 : d < 16 ? 4 : 0.5;
       if (k === 'smg') return d < 9 ? 7 : d < 28 ? 8 : 3;
       if (k === 'disc') return d < 9 ? 5 : d < 28 ? 8.5 : 4;
@@ -420,7 +596,7 @@ export class DuelBot {
       return d < 25 ? 5 : 6; // arc
     };
     let best = 'arc', bs = -1;
-    for (const k of ['arc', 'smg', 'scatter', 'disc', 'swarm', 'rail']) { const s = score(k); if (s > bs) { bs = s; best = k; } }
+    for (const k of WEAPON_ORDER) { const s = score(k); if (s > bs) { bs = s; best = k; } }
     return best;
   }
 
@@ -433,19 +609,22 @@ export class DuelBot {
     if (R && R.phase === 'live') {
       const items = R.items.filter((it) => it.up && R.canTake(1, it.id, P));
       const near = (it, w) => { const d = Math.hypot(it.p[0] - P.position.x, it.p[1] - P.position.y, it.p[2] - P.position.z); return d / w; };
-      let best = null, bs = Infinity;
+      let best = null, bs = Infinity, cur = null, cs = Infinity;
       for (const it of items) {
         let w = 0;
         if (it.kind === 'health') w = hpLow ? 3 : P.hp < 120 ? 0.6 : 0;
         else if (it.kind === 'armor') w = P.armor < 50 ? 0.8 : 0.2;
-        else if (it.kind === 'weapon') w = !P.arsenal.owned[it.item] ? ({ rail: 1.6, swarm: 1.4, disc: 1.3, smg: 1.0, scatter: 1.0 }[it.item] || 1) * L.pickSmart : 0.25;
+        else if (it.kind === 'weapon') w = !P.arsenal.owned[it.item] ? ({ rail: 1.6, swarm: 1.4, disc: 1.3, smg: 1.0, scatter: 1.0, helix: 1.3, flak: 1.35, lobber: 1.2, vortex: 1.1, coil: 1.15 }[it.item] || 1) * L.pickSmart : 0.25;
         if (w <= 0) continue;
         const s = near(it, w);
         if (s < bs) { bs = s; best = it; }
+        if (this.goalItem === it) { cur = it; cs = s; }
       }
+      // hysteresis: stick with the item we are already heading for unless another is clearly better
+      if (cur && cur !== best && cs < bs * 1.35) { best = cur; bs = cs; }
       if (R.power.up) { const s = Math.hypot(R.power.p[0] - P.position.x, R.power.p[1] - P.position.y, R.power.p[2] - P.position.z) / (1.8 * L.pickSmart); if (s < bs) { bs = s; best = { power: true, p: R.power.p }; } }
       // while fighting only detour for close / urgent items
-      if (best && (!fight || bs < (hpLow ? 30 : 12))) { want = best.p; kind = best.power ? 'power' : 'item'; }
+      if (best && (!fight || bs < (hpLow ? 30 : 12))) { want = best.p; kind = best.power ? 'power' : 'item'; this.goalItem = best.power ? null : best; } else this.goalItem = null;
     }
     if (!want && T && T.alive !== false) {
       if (fight && dist < 38 && Math.abs(T.position.y - P.position.y) < 6) { this.goalKind = 'fight'; this.goal = null; return null; }
@@ -454,7 +633,10 @@ export class DuelBot {
       want = tp; kind = fight ? 'chase' : 'hunt';
     }
     if (!want) return null;
-    if (!this.goal || this.goalKind !== kind || Math.hypot(this.goal[0] - want[0], this.goal[1] - want[1], this.goal[2] - want[2]) > 3 || this.replanT <= 0 || !this.path) {
+    // never re-plan mid-flight on a lift / pad / jet hop: finish the move first
+    const e0 = this.path && this.path[this.pathI];
+    const committed = !P.grounded && e0 && (e0.type === 'lift' || e0.type === 'pad' || e0.type === 'jet');
+    if (!committed && (!this.goal || this.goalKind !== kind || Math.hypot(this.goal[0] - want[0], this.goal[1] - want[1], this.goal[2] - want[2]) > 3 || this.replanT <= 0 || !this.path)) {
       this.goal = want.slice(); this.goalKind = kind;
       this._plan();
     }
@@ -491,7 +673,8 @@ export class DuelBot {
     const hd = Math.hypot(to.x - P.position.x, to.z - P.position.z), dy = to.y - P.position.y;
     const arrived = hd < (e.type === 'walk' ? 1.2 : 1.4) && Math.abs(dy) < 0.6 && (P.grounded || e.type === 'walk');
     if (arrived) { this.pathI++; this.edgeT = 0; return this._follow(0, goal); }
-    if (this.edgeT > (e.type === 'walk' ? 4 : 7)) { this.path = null; return steerToward(P, T, { fly: true }); }
+    if (this.edgeT > (e.type === 'walk' ? 4 : e.type === 'lift' ? 9 : 7)) { this.path = null; return steerToward(P, T, { fly: true }); }
+    if (e.type === 'lift') return liftSteer(P, this.arena.lifts[e.from.lift], to);
     if (e.type === 'pad') {
       // walk onto the pad, then ride it hands-off
       const pad = this.arena.pads[e.from.pad];
@@ -508,7 +691,8 @@ export class DuelBot {
       }
       return s;
     }
-    // jet hop: wait on the ground until there is enough fuel for it
+    // jet hop: take off from the validated spot (within ~0.7 m) once there is enough fuel for it
+    if (P.grounded && this.edgeT < 3.5 && Math.hypot(e.from.x - P.position.x, e.from.z - P.position.z) > 0.7 && Math.abs(e.from.y - P.position.y) < 0.6) return steerToward(P, [e.from.x, e.from.y, e.from.z], {});
     if (P.grounded && this.edgeT < 3) {
       const need = Math.min(100, (e.fuel || 60) + 10);
       if (P.fuel < need) { this.edgeT = Math.max(0, this.edgeT - dt * 0.8); return steerToward(P, [e.from.x, e.from.y, e.from.z], {}); }
@@ -533,7 +717,7 @@ export class DuelBot {
   _combatMove(dt, T, dist, fallback) {
     const P = this.P, L = this.L, A = this.arena;
     const W = DUEL_WEAPONS[P.arsenal ? P.arsenal.cur : 'arc'];
-    const pref = { scatter: 6, smg: 13, disc: 15, swarm: 17, rail: 30, arc: 17 }[W.key] || 16;
+    const pref = { scatter: 6, smg: 13, disc: 15, swarm: 17, rail: 30, arc: 17, helix: 17, coil: 11, lobber: 16, flak: 24, vortex: 14 }[W.key] || 16;
     this.strafeT -= dt;
     if (this.strafeT <= 0) { this.strafe = this.rnd() < 0.7 ? -this.strafe : this.strafe; this.strafeT = 0.5 + this.rnd() * 1.1; }
     const tx = T.position.x - P.position.x, tz = T.position.z - P.position.z, l = Math.hypot(tx, tz) || 1;
@@ -579,9 +763,10 @@ export class DuelBot {
     // perceived position: the delayed sample extrapolated by its own velocity (only changes of motion surprise the bot)
     const lag = Math.max(0, this.time - h[0]);
     let ax = h[1] + h[4] * lag, ay = h[2] + h[5] * lag * 0.5 + (W.key === 'rail' && L.cone < 3 ? 1.45 : 1.05), az = h[3] + h[6] * lag;
-    if (W.key === 'swarm' || W.key === 'disc') ay = h[2] + h[5] * lag * 0.5 + 0.8;
+    if (W.key === 'swarm' || W.key === 'disc' || W.key === 'flak') ay = h[2] + h[5] * lag * 0.5 + 0.8;
+    if (W.key === 'lobber' || W.key === 'vortex') ay = h[2] + 0.3; // lob at the feet: splash does the rest
     if (Number.isFinite(sp)) {
-      const d = Math.hypot(ax - eye.x, ay - eye.y, az - eye.z), tf = d / sp;
+      const d = Math.hypot(ax - eye.x, ay - eye.y, az - eye.z), tf = d / sp * (W.grav ? 1.15 : 1);
       ax += h[4] * tf * L.lead; ay += h[5] * tf * L.lead * 0.6; az += h[6] * tf * L.lead;
     }
     // smooth random aim error (grows with speeds)
@@ -592,12 +777,14 @@ export class DuelBot {
       this.err[k] = clamp(this.err[k] + this.errV[k] * dt, -1.5, 1.5);
     }
     const dx = ax - eye.x, dy = ay - eye.y, dz = az - eye.z, dd = Math.hypot(dx, dz);
-    const wantYaw = Math.atan2(-dx, -dz) + this.err[0] * errRad, wantPitch = Math.atan2(dy, dd) + this.err[1] * errRad * 0.7;
+    let basePitch = Math.atan2(dy, dd);
+    if (W.grav) { const bp = ballisticPitch(W.speed, W.grav, dd, dy); basePitch = bp === null ? 0.7 : bp; }
+    const wantYaw = Math.atan2(-dx, -dz) + this.err[0] * errRad, wantPitch = basePitch + this.err[1] * errRad * 0.7;
     const rate = L.turn * Math.PI / 180 * dt;
     inp.yaw = turnTo(P.yaw, wantYaw, rate);
     inp.pitch = clamp(P.pitch + clamp(wantPitch - P.pitch, -rate, rate), -1.4, 1.4);
     // angle between our new aim and the ideal (error-free) direction
-    const tYaw = Math.atan2(-dx, -dz), tPitch = Math.atan2(dy, dd);
+    const tYaw = Math.atan2(-dx, -dz), tPitch = basePitch;
     return Math.hypot(wrapAngle(inp.yaw - tYaw) * Math.cos(tPitch), inp.pitch - tPitch) * 180 / Math.PI;
   }
 
@@ -612,6 +799,11 @@ export class DuelBot {
     }
     if (def.key === 'scatter' && dist > 20) return false;
     if (def.key === 'swarm' && dist < 4) return false;
+    if (def.key === 'coil') return dist < def.range - 1 && aimErrDeg < Math.max(L.cone * 2.2, 7);
+    if (def.key === 'helix' && dist > def.range - 1) return false;
+    if (def.key === 'lobber' && (dist < 3.5 || dist > 34)) return false;
+    if (def.key === 'vortex' && (dist < 5 || dist > 30)) return false;
+    if (def.key === 'flak' && dist > 62) return false;
     // bursts: rookies pause between bursts
     if (L.burst < 1) { this.burstT = (this.burstT || 0) + 1 / 60; if (this.burstT % 1.4 > 1.4 * L.burst) return false; }
     return ok;

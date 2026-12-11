@@ -101,6 +101,19 @@
   .lb-card .rd { margin-top: 6px; font-size: 12px; letter-spacing: .2em; color: var(--dim); }
   .lb-card .rd.on { color: #8dffb0; }
   .lb-card.empty .nm { color: var(--dim); font-weight: 400; font-size: 13px; }
+  .lb-list { display: flex; flex-direction: column; gap: 4px; }
+  .lb-row { display: grid; grid-template-columns: minmax(120px, 1.3fr) minmax(90px, 1.4fr) 110px 110px 120px 52px; align-items: center; gap: 8px;
+    border: 1px solid var(--line); padding: 6px 10px; background: rgba(30,26,20,.4); font-size: 12px; }
+  .lb-row.me { border-color: rgba(95,232,255,.45); }
+  .lb-row.recon { opacity: .55; }
+  .lb-row .nm { font-size: 14px; color: #fff3dc; font-weight: bold; letter-spacing: .08em; overflow-wrap: anywhere; }
+  .lb-row .nm small { font-size: 9px; color: var(--dim); letter-spacing: .18em; font-weight: 400; }
+  .lb-row .pk { color: #c8bfae; letter-spacing: .04em; }
+  .lb-row .tm { font-size: 11px; letter-spacing: .12em; color: var(--dim); }
+  .lb-row .rd { font-size: 11px; letter-spacing: .16em; color: var(--dim); } .lb-row .rd.on { color: #8dffb0; }
+  .lb-row .nt { font-size: 11px; color: var(--cyan); letter-spacing: .06em; } .lb-row .nt.relay { color: var(--amber); }
+  .lb-row button.kick { padding: 3px 6px; font-size: 10px; grid-column: 6; }
+  @media (max-width: 720px) { .lb-row { grid-template-columns: 1fr 1fr 1fr; } .lb-row button.kick { grid-column: auto; } }
   .lb-set { font-size: 12px; color: #c8bfae; letter-spacing: .06em; line-height: 1.7; }
   .lb-set .row { margin: 3px 0; }
   .lb-set .opt { padding: 5px 10px; font-size: 11px; }
@@ -166,7 +179,7 @@
       <div class="row" id="darena"></div>
       <h2>ROUNDS</h2>
       <div class="row" id="drounds"></div>
-      <div class="sub" style="margin-top:10px">SKYFALL DUEL: a fast 1v1 jetpack duel on a hardlight arena floating above the cloud sea. Every round starts with just the Arc Pistol — grab the Pulse SMG, Plasma Scatter, Ricochet Disc, Swarm Launcher and Rail Lance from their pads, fight over armor, health and the OVERCHARGE / AEGIS / HASTE power-up. A round ends on the first elimination (falling into the clouds counts) — or after 90 s, most damage dealt wins. Solo: pick the bot's skill under DIFFICULTY.</div>
+      <div class="sub" style="margin-top:10px">SKYFALL DUEL: a fast jetpack duel in a multi-tier hardlight citadel above the cloud sea (five levels from the foundation deck to the crown, stairs, railings and updraft columns) — online rooms hold up to 4 pilots: 1v1 ROUNDS, BRAWL (free-for-all, respawn after 3 s, first to the kill limit) or 2v2 TEAM ROUNDS (wipe the other team; no friendly fire). Every round starts with just the Arc Pistol — grab the Pulse SMG, Helix Beam, Plasma Scatter, Storm Coil, Ricochet Disc, Vortex Caster, Swarm Launcher, Cinder Lobber, Burst Flak and Rail Lance from their pads, fight over armor, health and the OVERCHARGE / AEGIS / HASTE power-up. A round ends on the first elimination (dropping through one of the striped hazard gaps counts; in a brawl you are pulled back for 25 HP) — or after 90 s, most damage dealt wins. Solo: pick the bot's skill under DIFFICULTY.</div>
     </div>
     <div id="sfShipBox">
     <h2>SELECT STARFIGHTER</h2>
@@ -226,9 +239,9 @@
       <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move &nbsp; <kbd>Shift</kbd> sprint · in the air: <b>air-dash</b> &nbsp; double-tap a direction: dash (2 charges)</div>
       <div><kbd>Space</kbd> jump · <b>hold: jetpack</b> (fuel refills on the ground) · near a wall in the air: wall-kick</div>
       <div><kbd>Ctrl</kbd>/<kbd>C</kbd> slide (while running fast) &nbsp; <kbd>E</kbd> grapple hook (E again or <kbd>Space</kbd> to let go)</div>
-      <div>Left click / <kbd>F</kbd> fire — Rail Lance: hold to charge, release to fire &nbsp; right mouse: zoom</div>
-      <div><kbd>1</kbd>–<kbd>6</kbd> / wheel weapons &nbsp; <kbd>Q</kbd> last weapon &nbsp; <kbd>V</kbd> first / third person</div>
-      <div>Jump pads launch you between platforms · the energy barrier bounces you back · no fall damage — but the cloud sea is fatal</div>
+      <div>Left click / <kbd>F</kbd> fire — Rail Lance: hold to charge, release to fire · Helix Beam: hold on target to ramp &nbsp; right mouse: zoom</div>
+      <div><kbd>1</kbd>–<kbd>6</kbd> weapon groups (press again: next weapon in the group) &nbsp; wheel: next / previous &nbsp; <kbd>Q</kbd> last weapon &nbsp; <kbd>V</kbd> first / third person</div>
+      <div>Stairs, jump pads and glowing updraft columns link the tiers · railings stop accidental falls (hop them on purpose) · no fall damage — only the striped hazard gaps open onto the fatal cloud sea</div>
       <div><kbd>Esc</kbd>/<kbd>P</kbd> menu &nbsp; <kbd>M</kbd> mute &nbsp; <kbd>F3</kbd> net graph (online)</div>
     </div>
     <div class="keys hidden" id="groundKeys">
@@ -266,7 +279,8 @@
       <div class="lb-net" id="lobbyNet"></div>
     </div>
     <div id="lobbyRoom" class="hidden">
-      <div class="lb-players"><div class="lb-card" id="lbMe"></div><div class="lb-card" id="lbThem"></div></div>
+      <h2>PLAYERS <small id="lbCount"></small></h2>
+      <div class="lb-list" id="lbPlayers"></div>
       <h2>MATCH SETTINGS <small id="lbSetNote"></small></h2>
       <div class="lb-set" id="lbSettings"></div>
       <h2 id="lbPickHead">YOUR STARFIGHTER</h2>
