@@ -38,7 +38,7 @@ const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Da
 const r2 = (x) => Math.round((+x || 0) * 100) / 100;
 const r3 = (x) => Math.round((+x || 0) * 1000) / 1000;
 
-const HIT_HEAD_Y = 1.62, HIT_HEAD_R = 0.28, HIT_BODY_R = 0.42;
+const HIT_HEAD_Y = 1.62, HIT_HEAD_R = 0.32, HIT_BODY_R = 0.5;
 
 /** Shared hitbox geometry: body capsule (a..b, radius) + head sphere, from feet position and a low/standing flag. */
 export function hitboxOf(pos, low, out = {}) {

@@ -333,7 +333,16 @@ export function buildPilotMesh(team) {
       body.position.y = 0;
     }
   }
-  return { group: root, animate, setVisible(b) { root.visible = !!b; } };
+  // bright outline shell so pilots pop against the bright arena (inverted hull, back faces only)
+  const mOutline = new THREE.MeshBasicMaterial({ color: T.glow, side: THREE.BackSide, toneMapped: false });
+  const shells = [], outlines = [];
+  root.traverse((o) => { if (o.isMesh && o.geometry && o.geometry.type === 'BoxGeometry' && o.material !== mGlow) shells.push(o); });
+  for (const o of shells) {
+    const s = new THREE.Mesh(o.geometry, mOutline);
+    s.scale.set(1 + 0.1 / Math.max(0.05, o.geometry.parameters.width), 1 + 0.1 / Math.max(0.05, o.geometry.parameters.height), 1 + 0.1 / Math.max(0.05, o.geometry.parameters.depth));
+    s.castShadow = false; s.userData.outline = true; o.add(s); outlines.push(s);
+  }
+  return { group: root, animate, setVisible(b) { root.visible = !!b; }, setOutline(b) { for (const s of outlines) s.visible = !!b; } };
 }
 
 // ------------------------------------------------------------------------------------------------ world

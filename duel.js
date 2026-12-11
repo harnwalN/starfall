@@ -103,7 +103,7 @@ class DuelMatch {
       this.combat = this.sim.combat; this.rules = this.sim.rules;
       this.bot = new DuelBot(this.rival, arena, s.difficulty || 'normal', { nav: DuelNav.for(arena) });
       this.sim.onEvent = (t, d) => { try { this.onSimEvent(t, d); } catch (e) { console.error('duel event', t, e); } };
-      this.meHandle = world.addPilot(this.me, myTeam);
+      this.meHandle = world.addPilot(this.me, myTeam); this.meHandle.mesh.setOutline(false);
       this.rivalHandle = world.addPilot(this.rival, rivalTeam);
     } else this._initOnline();
     const ctl = this.controller = new DuelController(world.renderer.domElement);
@@ -186,14 +186,14 @@ class DuelMatch {
           P.pilot.index = P.side;
           if (!initial) this.hud.feed(`${P.name.toUpperCase()} JOINED${P.spec ? ' — NEXT ROUND' : ''}`, '#8dffb0');
         }
-        P.handle = this.world.addPilot(P.pilot, this._colorTeam(P));
+        P.handle = this.world.addPilot(P.pilot, this._colorTeam(P)); if (P.isMe) P.handle.mesh.setOutline(false);
         this.combat.targets.push(P.pilot);
       } else {
         const wasSpec = P.spec;
         P.spec = !!r.spec;
         if (r.team && r.team !== P.team && this.mode === 'team') {
           P.team = r.team; P.side = P.team === 'red' ? 1 : 0; P.pilot.team = this._logicTeam(P); P.pilot.index = P.side;
-          this.world.removePilot(P.handle); P.handle = this.world.addPilot(P.pilot, this._colorTeam(P));
+          this.world.removePilot(P.handle); P.handle = this.world.addPilot(P.pilot, this._colorTeam(P)); if (P.isMe) P.handle.mesh.setOutline(false);
           if (P.isMe) { this.myTeam = P.team; this.meIdx = P.side; for (const Q of this.players.values()) if (!Q.isMe) { this.world.removePilot(Q.handle); Q.handle = this.world.addPilot(Q.pilot, this._colorTeam(Q)); } }
         }
         if (P.isMe && wasSpec && !P.spec && this.mode === 'brawl') this.respawnAt = Math.min(this.respawnAt || Infinity, performance.now() + 800);
@@ -503,7 +503,7 @@ class DuelMatch {
     const homing = me.arsenal.cur === 'swarm' ? this.combat.pickHoming(me, this._aimO, this._aimD, DUEL_WEAPONS.swarm.cone) : null;
     const chainLock = me.arsenal.cur === 'coil' && me.alive ? this.combat.pickChain(me, this._aimO, this._aimD, DUEL_WEAPONS.coil.cone, DUEL_WEAPONS.coil.range) : null;
     const S = {
-      pilot: me, arsenal: me.arsenal, rival: this.rival, rivalVisible: this.rival.alive !== false && losTo(this.rival), camera: world.camera, rules: R, names: this.names, meIdx: this.meIdx,
+      pilot: me, arsenal: me.arsenal, aimO: this._aimO, aimD: this._aimD, rival: this.rival, rivalVisible: this.rival.alive !== false && losTo(this.rival), camera: world.camera, rules: R, names: this.names, meIdx: this.meIdx,
       dt, online: this.online, ping: this.net ? this.net.ping : null,
       path: this.net ? (this.net.state === 'reconnecting' ? 'RECONNECTING' : this.net.path ? this.net.path.type : null) : null,
       homing, chainLock, dmgRace: this._dmgRace(),

@@ -33,7 +33,7 @@ const DEFAULT_ICE = [
 const ICE_KEY = 'starfall-ice';
 export const NET_VERSION = 3; // v3: star topology (host relays, player ids p0..pN)
 /** Bump on every deploy that changes gameplay or the protocol — peers on different builds refuse to play. */
-export const BUILD_VERSION = '2026.12.10-sky2';
+export const BUILD_VERSION = '2026.12.11-sky3';
 
 // incoming message types that carry a sender timestamp `t` and feed a timing stream
 const STREAM_OF = { state: 'state', g_state: 'state', d_state: 'state', g_snap: 'snap', g_veh: 'veh' };

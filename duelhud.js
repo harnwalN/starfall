@@ -4,7 +4,8 @@
 // damage-direction arcs, speed lines and centre announcements. One 2D canvas + a few DOM nodes.
 import * as THREE from 'three';
 import { DUEL_WEAPONS, WEAPON_SLOTS, SLOT_NAMES } from './duelweapons.js';
-import { MOVE } from './duelpilot.js';
+import { MOVE, hitboxOf } from './duelpilot.js';
+import { rayCapsule, raySphere } from './duelweapons.js';
 import { POWER_NAMES } from './duelrules.js';
 
 const AMBER = '#ffb347', CYAN = '#5fe8ff', RED = '#ff4a3d', INK = '#e9e2d4', DIM = '#8a8478';
@@ -174,14 +175,31 @@ export class DuelHUD {
     return { x: (_v.x * 0.5 + 0.5) * this.W, y: (-_v.y * 0.5 + 0.5) * this.H };
   }
 
+  _onTarget(S) {
+    const cam = S.camera; if (!cam) return false;
+    const foes = S.rivals ? S.rivals.filter((r) => !r.ally && r.visible).map((r) => r.pilot) : (S.rival && S.rivalVisible ? [S.rival] : []);
+    let o = cam.position; if (S.aimO && S.aimD) { o = S.aimO; _f.copy(S.aimD); } else cam.getWorldDirection(_f);
+    for (const T of foes) {
+      if (!T || T.alive === false) continue;
+      const h = T.hitbox ? T.hitbox({}) : hitboxOf(T.position, false, {});
+      if (rayCapsule(o.x, o.y, o.z, _f.x, _f.y, _f.z, h.ax, h.ay, h.az, h.bx, h.by, h.bz, h.r, 400) < Infinity) return true;
+      if (raySphere(o.x, o.y, o.z, _f.x, _f.y, _f.z, h.hx, h.hy, h.hz, h.hr, 400) < Infinity) return true;
+    }
+    return false;
+  }
+
   _crosshair(ctx, cx, cy, P, A, S) {
     const W = DUEL_WEAPONS[A.cur];
     const air = !P.grounded;
     const spread = (W.spread || 0) * (air ? (W.airSpread || 1) : 1);
     const fovK = (this.H / 2) / Math.tan((S.camera.fov * Math.PI / 180) / 2);
     const rs = Math.max(4, Math.tan(spread * 1.6) * fovK);
-    ctx.strokeStyle = 'rgba(255,255,255,0.92)'; ctx.fillStyle = 'rgba(255,255,255,0.95)'; ctx.lineWidth = 2;
-    ctx.shadowColor = 'rgba(0,0,0,.8)'; ctx.shadowBlur = 3;
+    // crosshair turns red while the centre ray is on a visible enemy's body
+    const onT = this._onTarget(S);
+    const ink = onT ? 'rgba(255,70,60,1)' : 'rgba(255,255,255,0.95)';
+    ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineWidth = 1.5;
+    // crisp 1 px dark outline instead of a soft blur, so thin lines stay sharp on bright backgrounds
+    ctx.shadowColor = 'rgba(0,0,0,.95)'; ctx.shadowBlur = 0; ctx.shadowOffsetX = 1; ctx.shadowOffsetY = 1;
     const col = ITEM_HEX[A.cur];
     ctx.beginPath();
     switch (A.cur) {
@@ -258,7 +276,7 @@ export class DuelHUD {
         break;
       }
     }
-    ctx.shadowBlur = 0;
+    ctx.shadowBlur = 0; ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 0;
     // fuel arc (left), grapple cooldown (right), dash pips (below)
     const fuel = P.fuel / MOVE.FUEL;
     ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.14)';

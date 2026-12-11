@@ -9,12 +9,12 @@ import * as THREE from 'three';
 export const DUEL_WEAPONS = {
   arc: {
     key: 'arc', slot: 0, name: 'ARC PISTOL', short: 'ARC', type: 'proj', proj: 'bolt', speed: 150, dmg: 18, rate: 5, auto: true,
-    spread: 0.003, airSpread: 1.6, pickup: Infinity, max: Infinity, life: 1.2, radius: 0.12, color: 0x7fe9ff,
+    spread: 0.002, airSpread: 1.15, pickup: Infinity, max: Infinity, life: 1.2, radius: 0.12, color: 0x7fe9ff,
     desc: 'Default sidearm. Fast semi-auto arc bolts — reliable at any range.',
   },
   smg: {
     key: 'smg', slot: 1, name: 'PULSE SMG', short: 'PULSE', type: 'hitscan', dmg: 7, head: 1.5, rate: 12, auto: true,
-    spread: 0.026, airSpread: 1, pickup: 120, max: 200, range: 120, color: 0xb8ff6a,
+    spread: 0.016, airSpread: 1, pickup: 120, max: 200, range: 120, color: 0xb8ff6a,
     desc: 'High-rate pulse stream. Low damage per hit but no accuracy penalty while jetting.',
   },
   helix: {
@@ -24,7 +24,7 @@ export const DUEL_WEAPONS = {
   },
   scatter: {
     key: 'scatter', slot: 2, name: 'PLASMA SCATTER', short: 'SCATTER', type: 'hitscan', pellets: 10, dmg: 8, head: 1.25, rate: 1.1, auto: true,
-    spread: 0.07, airSpread: 1.25, pickup: 10, max: 16, range: 42, color: 0xff9a3c, kb: 1.1, selfKb: 11,
+    spread: 0.058, airSpread: 1.15, pickup: 10, max: 16, range: 42, color: 0xff9a3c, kb: 1.1, selfKb: 11,
     desc: 'Close-range plasma burst. Huge knockback — fire it at the floor to blast yourself skyward.',
   },
   coil: {
@@ -57,7 +57,7 @@ export const DUEL_WEAPONS = {
   },
   flak: {
     key: 'flak', slot: 4, name: 'BURST FLAK', short: 'FLAK', type: 'proj', proj: 'flak', speed: 70, rate: 1.6, auto: true,
-    spread: 0.008, airSpread: 1, splash: 32, splashR: 4.5, fullR: 1.5, edgeMin: 0.4, airMul: 1.4, prox: 1.5, arm: 4, kb: 4.5, selfMul: 0.5,
+    spread: 0.004, airSpread: 1, splash: 32, splashR: 4.5, fullR: 1.5, edgeMin: 0.4, airMul: 1.4, prox: 1.5, arm: 4, kb: 4.5, selfMul: 0.5,
     life: 0.9, radius: 0.14, pickup: 10, max: 20, color: 0xffe08a,
     desc: 'Proximity shells that burst in the air next to a pilot. +40% damage against anyone airborne.',
   },
