@@ -29,11 +29,14 @@ const DEFAULT_ICE = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
+  // standard-port STUN fallbacks: many school / work firewalls block Google's port 19302 but allow 3478
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:3478' },
 ];
 const ICE_KEY = 'starfall-ice';
 export const NET_VERSION = 3; // v3: star topology (host relays, player ids p0..pN)
 /** Bump on every deploy that changes gameplay or the protocol — peers on different builds refuse to play. */
-export const BUILD_VERSION = '2026.12.11-sky3';
+export const BUILD_VERSION = '2026.12.11-sky4';
 
 // incoming message types that carry a sender timestamp `t` and feed a timing stream
 const STREAM_OF = { state: 'state', g_state: 'state', d_state: 'state', g_snap: 'snap', g_veh: 'veh' };
